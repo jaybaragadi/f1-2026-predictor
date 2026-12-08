@@ -1,6 +1,6 @@
-# F1 2026 Race Predictor
+# F1 Race Predictor
 
-An AI-powered Formula 1 race prediction system that uses a 5-algorithm stacking ensemble trained on leak-free historical data to predict 2026 Grand Prix finishing positions.
+An AI-powered Formula 1 race prediction system that uses a 5-algorithm stacking ensemble trained on leak-free historical data to predict Grand Prix finishing positions. The pipeline is season-agnostic: it targets `Config.SEASON` (currently 2026) and moves to 2027+ by adding reference CSVs — no code changes.
 
 ![Python](https://img.shields.io/badge/Python-3.11+-blue?style=for-the-badge&logo=python)
 ![Flask](https://img.shields.io/badge/Flask-3.0-lightgrey?style=for-the-badge&logo=flask)
@@ -11,33 +11,43 @@ An AI-powered Formula 1 race prediction system that uses a 5-algorithm stacking 
 
 ## Features
 
-- **Leak-free ML model** — all rolling features use `.shift(1)` so the current race result never leaks into its own prediction
+- **Season-agnostic** — season comes from `TARGET_SEASON` or the latest complete set of `data/reference/{season}_{drivers,teams,calendar}.csv`; `python season_data.py rollover --season 2027` creates the next season's files
+- **Leak-free ML model** — driver features use `.shift(1)`, team/circuit features only aggregate *previous races* (no teammate same-race leakage), imputation is fitted on the training split only, and all CV is forward-chaining (`TimeSeriesSplit` over races)
+- **Explicit DNF handling** — non-finishers get `Position = last classified + 1` and `IsDNF = 1`, identically in collection and training
+- **Unique finishing order** — predictions are ranked 1..N with deterministic tie-breaking (grid, then driver number)
 - **5-algorithm stacking ensemble** — Ridge, Lasso, XGBoost, GradientBoosting, RandomForest with Ridge meta-learner
 - **50 engineered features** including rolling form, track-specific performance, qualifying form, teammate gaps, championship pressure, reliability, and career stats
 - **Dynamic feature cache** — app.py adapts automatically to any feature set; no hardcoded lists
 - **Track-aware predictions** — circuit history for each driver and team is looked up per-race
-- **Auto-retrain pipeline** — after each race, `auto_retrain.py --round N` fetches FastF1 data, appends to the dataset, rebuilds features, and retrains
-- **GitHub Actions cron** — model auto-updates every Monday at 2AM UTC
+- **Auto-retrain pipeline** — after each race, `auto_retrain.py --round N` (or `--all`) fetches FastF1 data, appends to the dataset, rebuilds features, and retrains
+- **GitHub Actions** — CI (pytest + smoke train + `/api/predict`) on every PR; scheduled retrain Mon/Tue 06:00 UTC that fails loudly and commits updated artifacts
 
 ---
 
 ## Model Performance
 
-| Metric | Training | Test |
+| Metric | Training | Test (most recent 20% of races) |
 |--------|----------|------|
-| Accuracy within ±2 positions | 50.4% | **40.9%** |
-| Accuracy within ±3 positions | 68.6% | **59.9%** |
-| MAE | 2.59 positions | 3.23 positions |
-| R² | 0.630 | 0.451 |
-| Overfitting gap (Train R² − Test R²) | | **0.179** |
+| Accuracy within ±2 positions | 55.1% | **39.6%** |
+| MAE | 2.33 positions | 3.24 positions |
+| R² | 0.701 | 0.443 |
+| Forward-chaining CV R² (train split) | 0.508 ± 0.092 | |
 
-> **Why ~41% and not 80%+?**
-> Earlier versions reported 82% accuracy, but that was inflated by data leakage — rolling features included the current race's result when predicting that same race, and `train_test_split()` randomly mixed future races into training. After fixing both issues with `.shift(1)` throughout and switching to a time-based split, the honest test accuracy is ~41% within ±2 positions. This is genuine generalisation on unseen future races, which is the only number that matters for real-world use.
+> **Why ~40% and not 80%+?**
+> Earlier versions reported 82% accuracy, but that was inflated by data leakage — rolling features included the current race's result when predicting that same race, and `train_test_split()` randomly mixed future races into training. After fixing both issues with `.shift(1)` throughout and switching to a time-based split, the honest test accuracy is ~40% within ±2 positions. Later fixes removed the remaining leaks (team/circuit aggregates that included teammates' same-race results, whole-dataset median imputation, KFold CV inside stacking and tuning). This is genuine generalisation on unseen future races, which is the only number that matters for real-world use.
 
 ### Top Features (by XGBoost importance)
 
 | Feature | Importance | Description |
 |---------|-----------|-------------|
+| Points_Rolling_10 | 33.4% | 10-race points average (prior races only) |
+| Points_Rolling_5 | 11.7% | 5-race points form |
+| ChampionshipPosition | 10.0% | Standings position before the race |
+| Position_Rolling_10 | 6.1% | 10-race finishing average |
+| TeamRaceAvgPosition | 5.7% | Team's average finish over previous races |
+| GridPosition | 4.2% | Qualifying result for this race |
+
+---------|-----------|-------------|
 | Points_Rolling_10 | 34.1% | 10-race points average (prior races only) |
 | ChampionshipPosition | 11.2% | Current standings position |
 | TeamYearBest | 9.7% | Best result for driver's team this year |
@@ -106,7 +116,7 @@ Test R²: 0.451
 Model saved to: model/saved_models/
 ```
 
-> Training takes ~10–15 minutes with hyperparameter tuning enabled (`TUNE_HYPERPARAMETERS = True` in `train_model.py`). Set it to `False` for a ~30-second run at slightly lower quality.
+> Training takes several minutes with hyperparameter tuning (temporal CV). Set `F1_TUNE_HYPERPARAMETERS=0` to skip tuning, or `F1_FAST_TRAIN=1` for a ~10-second smoke run.
 
 ### 4. Run the app
 
@@ -120,7 +130,7 @@ Open: **http://127.0.0.1:5001**
 
 ## How to Use
 
-1. **Select a race** from the 2026 calendar dropdown
+1. **Select a race** from the season calendar dropdown
 2. **Enter grid positions** — manually type qualifying results, or click **Load Default Grid** for a championship-order baseline
 3. **Click Predict** — results appear instantly with predicted finishing order, grid position, and positions gained/lost
 4. **Compare circuits** — run the same grid through Monaco vs Monza to see how track history shapes predictions
@@ -145,8 +155,7 @@ f1-2026-predictor/
 ├── model/
 │   ├── train_model.py                # 5-algorithm stacking ensemble
 │   └── saved_models/
-│       ├── f1_race_predictor_model.pkl
-│       ├── scaler.pkl
+│       ├── f1_race_predictor_model.pkl   # Pipeline: SimpleImputer -> StandardScaler -> ensemble
 │       ├── feature_columns.pkl
 │       └── model_metadata.json       # accuracy, R², feature importance
 │
@@ -158,16 +167,20 @@ f1-2026-predictor/
 │   ├── processed/
 │   │   └── f1_race_features.csv          # output of build_features.py
 │   └── reference/
-│       ├── 2026_drivers.csv              # 22 drivers, numbers, teams
-│       └── 2026_teams.csv               # 11 teams, engine suppliers
+│       ├── {season}_drivers.csv          # numbers, codes, teams, champion flag
+│       ├── {season}_teams.csv            # teams, power units, historical names
+│       └── {season}_calendar.csv         # rounds, dates, sprint format, CircuitKey
 │
 ├── auto_retrain.py                   # Post-race retrain pipeline
 ├── grid_manager.py                   # Default grid logic
-├── config.py                         # All paths, driver/team/race lists
+├── config.py                         # Paths, Config.SEASON resolution, CORS, training flags
+├── season_data.py                    # Reference loaders + season rollover CLI
+├── tests/                            # pytest suite
 ├── requirements.txt
 └── .github/
     └── workflows/
-        └── auto-retrain.yml          # Monday 2AM UTC cron job
+        ├── ci.yml                    # pytest + smoke train/predict + rollover dry run
+        └── auto-retrain.yml          # post-race-weekend retrain
 ```
 
 ---
@@ -179,13 +192,15 @@ All 50 model features are computed in `feature_engineering/build_features.py` wi
 | Group | Features | Leak-prevention |
 |-------|----------|-----------------|
 | Rolling form (3/5/10 race) | Position, Points, PositionsGained, Podiums, DNFs | `.rolling().shift(1)` |
-| Track-specific | DriverTrackAvg, DriverTrackBest, TeamTrackAvg, TeamCircuitBest, CircuitAvgPosition, CircuitBestPosition, CircuitRacesCount | `expanding().shift(1)` |
+| Track-specific | DriverTrackAvg, DriverTrackBest, TeamTrackAvg, TeamCircuitBest, CircuitAvgPosition, CircuitBestPosition, CircuitRacesCount | driver: `expanding().shift(1)`; team/circuit: previous races only |
 | Momentum | PointsMomentum, WinStreak, PodiumStreak, PointsFinishStreak, RecentReliability, GapToLeader | `.shift(1)` |
-| Team | TeamYearPoints, TeamYearAvgPosition, TeamRaceAvgPosition, TeamYearReliability, TeamYearBest, TeamRecentForm | `expanding().shift(1)` |
+| Team | TeamYearPoints, TeamYearAvgPosition, TeamRaceAvgPosition, TeamYearReliability, TeamYearBest, TeamRecentForm | aggregated per race, accumulated over previous races only |
 | Qualifying/race pace | GridPosition (raw), AvgRacePaceVsQuali, QualifyingAdvantage | GridPosition is current race; rolling averages `.shift(1)` |
-| Championship | ChampionshipPoints, ChampionshipPosition, FightingForTitle, GapToLeader | Already correct in source data |
+| Championship | ChampionshipPoints, ChampionshipPosition, FightingForTitle, GapToLeader | points before the race; grouped `.rank()` |
 | Experience | CareerRaceCount, CareerWins, CareerPodiums, CareerPoints, RacesWithTeam | `expanding().shift(1)` |
-| Qualifying form | GridPosition_Rolling_3, GridPosition_Rolling_5, TeamMateGridGap | `.rolling().shift(1)` |
+| Qualifying form | GridPosition_Rolling_3, GridPosition_Rolling_5, TeamMateGridGap | `.rolling().shift(1)`; teammate gap excludes the driver's own grid slot |
+
+Missing values (debuts, new circuits) stay NaN in the feature file and are imputed with **training-split medians** inside the saved pipeline. At prediction time a missing track/team history uses that neutral default — never the driver's row from a different circuit.
 
 ---
 
@@ -209,14 +224,22 @@ Returns model load status and metadata.
     "accuracy": "40.9%",
     "model_type": "5-Algorithm Ensemble",
     "track_aware": true,
-    "defending_champion": "Lando Norris (#1)"
+    "defending_champion": "Lando Norris (#1)",
+    "history_seasons": [2023, 2024, 2025]
   }
+}
+```
+
+All counts, the season and the defending champion are read from the season's reference CSVs.
+
+```json
+{
 }
 ```
 
 ### `GET /api/races`
 
-Returns all 24 races with status (`completed` / `today` / `upcoming`) and sprint flags.
+Returns the season calendar with status (`completed` / `today` / `upcoming`) and sprint flags.
 
 ```json
 [
@@ -235,7 +258,7 @@ Returns all 24 races with status (`completed` / `today` / `upcoming`) and sprint
 
 ### `GET /api/drivers`
 
-Returns all 22 drivers with number, code, name, team, championships.
+Returns the season's drivers with number, code, name, team, championships.
 
 ### `GET /api/default-grid`
 
@@ -287,9 +310,10 @@ Returns a championship-order grid (suitable as a starting point for predictions)
 ```
 
 **Validation rules:**
-- Exactly 22 driver codes required
-- Grid positions must be 1–22, all unique
+- Every driver of the season (N = number of drivers in `{season}_drivers.csv`) is required
+- Grid positions must be integers 1–N, all unique; invalid values return **HTTP 400**
 - `race` must exactly match a name from `GET /api/races`
+- Returned `position` values are always the unique ranks 1..N
 
 ### `GET /health`
 
@@ -314,17 +338,37 @@ python auto_retrain.py --round 3
 # Auto-detect latest completed race by date
 python auto_retrain.py --auto
 
-# Process all completed 2026 races in order
+# Collect every completed round of Config.SEASON not yet stored (used by cron)
 python auto_retrain.py --all
+
+# Rebuild features and retrain from local data only
+python auto_retrain.py --retrain-only
 ```
 
 **What it does:**
-1. Fetches race results from FastF1 for the given round
+1. Fetches race results from FastF1 for the given round (DNFs encoded explicitly)
 2. Appends new rows to `data/raw/historical_race_results.csv` (skip-if-exists safe)
 3. Calls `build_features.py` on the updated dataset → saves `f1_race_features.csv`
 4. Calls `train_model.py` → overwrites saved model artifacts
 
-**GitHub Actions** runs `python auto_retrain.py --auto` every Monday at 2:00 AM UTC. If the model files change, it commits and pushes automatically. Requires a `PAT_TOKEN` secret in the repository settings (Settings → Secrets → Actions).
+**GitHub Actions** (`auto-retrain.yml`) runs `python auto_retrain.py --all` on Mondays and Tuesdays at 06:00 UTC, re-runs the app tests against the new model, and commits `model/saved_models/` + the raw results CSV with the built-in `GITHUB_TOKEN` (Render redeploys from `main`). Failures fail the job; nothing is swallowed.
+
+---
+
+## New Season (2027 and beyond)
+
+```bash
+# 1. Create reference files: FastF1 schedule + previous season's lineup as a template
+python season_data.py rollover --season 2027        # add --offline to shift last year's calendar
+# 2. Edit data/reference/2027_drivers.csv / 2027_teams.csv for driver moves, new teams
+#    (put old team names in HistoricalNames so team history carries over) and set
+#    CircuitKey for new venues (blank = no history).
+python season_data.py show --season 2027
+# 3. Retrain - the app, training and automation pick up 2027 automatically
+python feature_engineering/build_features.py && python model/train_model.py
+```
+
+`Config.SEASON` resolves to `TARGET_SEASON` if set, else the newest season with all three reference files. History used for training is the `HISTORY_SEASONS` (default 3) seasons before it.
 
 ---
 
@@ -335,16 +379,16 @@ python auto_retrain.py --all
 1. Push to GitHub
 2. Create a new **Web Service** on [render.com](https://render.com), connect the repository
 3. Set:
-   - **Build command**: `pip install -r requirements.txt && python feature_engineering/build_features.py && python model/train_model.py`
-   - **Start command**: `python app/app.py`
-   - **Environment variable**: `SECRET_KEY` = any random string
-4. The app listens on `0.0.0.0:$PORT` (Render injects `PORT` automatically)
+   - **Build command**: `pip install -r requirements.txt`
+   - **Start command**: `gunicorn app.app:app --bind 0.0.0.0:$PORT --workers 2 --timeout 120` (same as `render.yaml`, `Procfile`, `railway.json`)
+   - **Environment variables**: `SECRET_KEY` = any random string; optional `CORS_ORIGINS` (comma-separated, defaults to localhost only — the UI is same-origin), `TARGET_SEASON`
+4. The model loads when gunicorn imports `app.app`; check `/health` for `"model_loaded": true`.
 
-> The `HOST = '0.0.0.0'` and `PORT = int(os.getenv('PORT', 5001))` in `config.py` handle this automatically.
+Windows: `python app/serve_windows.py` (waitress). Local dev: `python app/app.py`.
 
 ---
 
-## 2026 Season
+## 2026 Season (reference data example)
 
 **22 drivers, 11 teams, 24 races — 6 sprint weekends**
 
@@ -374,7 +418,7 @@ python auto_retrain.py --all
 | Data | pandas, numpy, FastF1 |
 | Backend | Python 3.11, Flask 3.0, Flask-CORS |
 | Frontend | HTML5, CSS3 (F1 dark theme), vanilla JavaScript |
-| CI/CD | GitHub Actions |
+| CI/CD | GitHub Actions, pytest |
 
 ---
 

@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>F1 2026 Race Predictor 🏎️</title>
+    <title>F1 {{ season }} Race Predictor 🏎️</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
     <link href="https://fonts.googleapis.com/css2?family=Rajdhani:wght@300;400;500;600;700&family=Orbitron:wght@400;500;700;900&display=swap" rel="stylesheet">
 </head>
@@ -14,7 +14,7 @@
             <div class="header-content">
                 <h1 class="logo">
                     <span class="logo-icon">🏎️</span>
-                    <span class="logo-text">F1 2026 Race Predictor</span>
+                    <span class="logo-text">F1 {{ season }} Race Predictor</span>
                 </h1>
                 <p class="tagline">AI-Powered Race Position Predictions</p>
             </div>
@@ -60,7 +60,7 @@
                     Set Grid Positions
                 </h2>
                 <div class="grid-info">
-                    <p>Enter the starting grid positions for all 22 drivers</p>
+                    <p>Enter the starting grid positions for all {{ n_drivers }} drivers</p>
                 </div>
                 <div id="grid-container" class="grid-container">
                     <!-- Grid inputs will be populated by JavaScript -->
@@ -89,7 +89,7 @@
                 </div>
                 <div class="predictions-footer">
                     <p class="disclaimer">
-                        ⚠️ Predictions are based on historical data (2022-2025) and may not account for 2026 regulation changes or unforeseen circumstances.
+                        ⚠️ Predictions are based on historical data ({{ history_range }}) and may not account for {{ season }} regulation changes or unforeseen circumstances.
                     </p>
                 </div>
             </section>
@@ -100,8 +100,8 @@
     <!-- Footer -->
     <footer class="footer">
         <div class="container">
-            <p>&copy; 2026 F1 Race Predictor | Built with FastF1, 5-Algorithm Stacking Ensemble, Flask</p>
-            <p class="footer-note">Model trained on 2022-2025 F1 data | Predictions for entertainment purposes</p>
+            <p>&copy; {{ season }} F1 Race Predictor | Built with FastF1, 5-Algorithm Stacking Ensemble, Flask</p>
+            <p class="footer-note">Model trained on {{ history_range }} F1 data | Predictions for entertainment purposes</p>
         </div>
     </footer>
 

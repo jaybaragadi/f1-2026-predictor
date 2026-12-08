@@ -1,5 +1,5 @@
 """
-Step 1: Collect Historical F1 Data (2022-2025)
+Step 1: Collect Historical F1 Data (the HISTORY_SEASONS seasons before Config.SEASON)
 This script collects race and qualifying results from FastF1
 """
 
@@ -13,7 +13,7 @@ warnings.filterwarnings('ignore')
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from utils.fastf1_helpers import collect_full_season, get_driver_standings
-from config import YEARS_TO_COLLECT, RAW_DATA_DIR
+from config import CURRENT_SEASON, YEARS_TO_COLLECT, RAW_DATA_DIR
 
 
 def main():
@@ -21,7 +21,7 @@ def main():
     Main function to collect all historical data
     """
     print("\n" + "="*70)
-    print("🏎️  F1 2026 PREDICTOR - DATA COLLECTION")
+    print(f"🏎️  F1 {CURRENT_SEASON} PREDICTOR - DATA COLLECTION ({YEARS_TO_COLLECT})")
     print("="*70)
     
     all_race_results = []

@@ -1,392 +1,173 @@
 """
-Default Grid Manager for F1 Race Predictor
-==========================================
+Default Grid Manager for the F1 Race Predictor.
 
-Automatically fetch and set default grids from:
-1. Qualifying results (preferred for current race)
-2. Previous race results (if qualifying not available)
-3. Championship standings (fallback)
-
-This allows quick predictions without manual grid entry.
+Sources (best first):
+1. Qualifying results for the race (FastF1)
+2. Previous race finishing order (FastF1)
+3. Championship standings computed from collected race results
+4. Previous season's final standings / reference pedigree order
 
 Usage:
     python grid_manager.py --race-number 2 --from-quali
     python grid_manager.py --race-number 2 --from-prev-race
-    python grid_manager.py --auto  # Auto-detect best source
-
-Author: Enhanced for 2026 season
-Date: March 2026
+    python grid_manager.py --from-championship
+    python grid_manager.py --race-number 2 --auto
+    python grid_manager.py --show
 """
 
-import os
-import sys
-import json
 import argparse
+import json
+import sys
 from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
-import fastf1
-from fastf1.ergast import Ergast
 
-# ==================== CONFIGURATION ====================
-class Config:
-    PROJECT_ROOT = Path(__file__).parent
-    DATA_DIR = PROJECT_ROOT / 'data'
-    RAW_DIR = DATA_DIR / 'raw' / '2026'
-    REFERENCE_DIR = DATA_DIR / 'reference'
-    
-    DEFAULT_GRID_FILE = DATA_DIR / 'default_grid.json'
-    
-    SEASON = 2026
-    
-    # Driver numbers (2026 grid) — must match official FIA/FastF1 numbers
-    # Cross-referenced against config.py DRIVERS_2026
-    DRIVER_NUMBERS = {
-        1:  'NOR',  # Lando Norris (2025 Champion)
-        3:  'VER',  # Max Verstappen
-        5:  'BOR',  # Gabriel Bortoleto (Audi)
-        6:  'HAD',  # Isack Hadjar (Red Bull)
-        10: 'GAS',  # Pierre Gasly (Alpine)
-        11: 'PER',  # Sergio Perez (Cadillac)
-        12: 'ANT',  # Andrea Kimi Antonelli (Mercedes)
-        14: 'ALO',  # Fernando Alonso (Aston Martin)
-        16: 'LEC',  # Charles Leclerc (Ferrari)
-        18: 'STR',  # Lance Stroll (Aston Martin)
-        23: 'ALB',  # Alexander Albon (Williams)
-        27: 'HUL',  # Nico Hulkenberg (Audi)
-        30: 'LAW',  # Liam Lawson (RB)
-        31: 'OCO',  # Esteban Ocon (Haas)
-        41: 'LIN',  # Arvid Lindblad (RB) — 2026 rookie
-        43: 'COL',  # Franco Colapinto (Alpine)
-        44: 'HAM',  # Lewis Hamilton (Ferrari)
-        55: 'SAI',  # Carlos Sainz (Williams)
-        63: 'RUS',  # George Russell (Mercedes)
-        77: 'BOT',  # Valtteri Bottas (Cadillac)
-        81: 'PIA',  # Oscar Piastri (McLaren)
-        87: 'BEA',  # Oliver Bearman (Haas)
-    }
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from config import Config  # noqa: E402
+import season_data  # noqa: E402
+
+DEFAULT_GRID_FILE = Config.DATA_DIR / 'default_grid.json'
 
 
-# ==================== DATA FETCHING ====================
-def fetch_qualifying_grid(race_number):
-    """Fetch grid positions from qualifying session"""
-    
-    print(f"\n{'='*70}")
-    print(f"FETCHING QUALIFYING GRID - RACE {race_number}")
-    print(f"{'='*70}")
-    
+def _session(race_number, session_type, season):
+    import fastf1
+
+    cache_dir = Config.RAW_DATA_DIR / 'cache'
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    fastf1.Cache.enable_cache(str(cache_dir))
+    session = fastf1.get_session(season, race_number, session_type)
+    session.load(laps=False, telemetry=False, weather=False, messages=False)
+    return session
+
+
+def _positions_from_results(results):
+    """{code: position}; missing positions go to the back in their listed order."""
+    pos = pd.to_numeric(results['Position'], errors='coerce')
+    order = results.assign(_pos=pos).sort_values('_pos', na_position='last', kind='stable')
+    return {code: i for i, code in enumerate(order['Abbreviation'], 1)}
+
+
+def fetch_qualifying_grid(race_number, season=None):
+    season = season or Config.SEASON
     try:
-        # Enable cache
-        cache_dir = Config.RAW_DIR / 'cache'
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        fastf1.Cache.enable_cache(str(cache_dir))
-        
-        # Load qualifying session
-        print(f"Loading qualifying session for Race {race_number}...")
-        session = fastf1.get_session(Config.SEASON, race_number, 'Q')
-        session.load()
-        
-        results = session.results
-        
-        grid = {
-            'source': 'qualifying',
-            'race_number': race_number,
-            'race_name': session.event['EventName'],
-            'circuit': session.event['Location'],
-            'date': str(session.event['EventDate']),
-            'positions': {}
-        }
-        
-        print(f"✓ Race: {grid['race_name']}")
-        print(f"✓ Circuit: {grid['circuit']}")
-        print(f"\nGrid Positions from Qualifying:")
-        print(f"{'-'*70}")
-        
-        for idx, row in results.iterrows():
-            driver_code = row['Abbreviation']
-            position = int(row['Position']) if pd.notna(row['Position']) else 99
-            
-            grid['positions'][driver_code] = position
-            
-            if position <= 10:
-                print(f"  P{position:2d}  {driver_code:3s}  ({row['TeamName']})")
-        
-        print(f"{'-'*70}")
-        print(f"✓ Grid positions extracted: {len(grid['positions'])} drivers")
-        
-        return grid
-        
+        session = _session(race_number, 'Q', season)
+        return {'source': 'qualifying', 'season': season, 'race_number': race_number,
+                'race_name': session.event['EventName'], 'date': str(session.event['EventDate']),
+                'positions': _positions_from_results(session.results)}
     except Exception as e:
         print(f"❌ Error fetching qualifying: {e}")
         return None
 
 
-def fetch_previous_race_grid(race_number):
-    """Fetch grid from previous race finishing positions"""
-    
+def fetch_previous_race_grid(race_number, season=None):
+    season = season or Config.SEASON
     if race_number <= 1:
-        print("⚠ No previous race available for Race 1")
+        print("⚠ No previous race available for round 1")
         return None
-    
-    prev_race = race_number - 1
-    
-    print(f"\n{'='*70}")
-    print(f"FETCHING PREVIOUS RACE RESULTS - RACE {prev_race}")
-    print(f"{'='*70}")
-    
     try:
-        cache_dir = Config.RAW_DIR / 'cache'
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        fastf1.Cache.enable_cache(str(cache_dir))
-        
-        # Load previous race
-        print(f"Loading Race {prev_race} results...")
-        session = fastf1.get_session(Config.SEASON, prev_race, 'R')
-        session.load()
-        
-        results = session.results
-        
-        grid = {
-            'source': 'previous_race',
-            'race_number': race_number,
-            'source_race': prev_race,
-            'race_name': session.event['EventName'],
-            'positions': {}
-        }
-        
-        print(f"✓ Using results from: {grid['race_name']}")
-        print(f"\nGrid Positions from Previous Race:")
-        print(f"{'-'*70}")
-        
-        for idx, row in results.iterrows():
-            driver_code = row['Abbreviation']
-            position = int(row['Position']) if pd.notna(row['Position']) else 99
-            
-            grid['positions'][driver_code] = position
-            
-            if position <= 10:
-                print(f"  P{position:2d}  {driver_code:3s}  ({row['TeamName']})")
-        
-        print(f"{'-'*70}")
-        print(f"✓ Grid positions extracted: {len(grid['positions'])} drivers")
-        
-        return grid
-        
+        session = _session(race_number - 1, 'R', season)
+        return {'source': 'previous_race', 'season': season, 'race_number': race_number,
+                'source_race': race_number - 1, 'race_name': session.event['EventName'],
+                'positions': _positions_from_results(session.results)}
     except Exception as e:
         print(f"❌ Error fetching previous race: {e}")
         return None
 
 
-def fetch_championship_grid():
-    """Fetch grid from championship standings (fallback)"""
-    
-    print(f"\n{'='*70}")
-    print("FETCHING CHAMPIONSHIP STANDINGS")
-    print(f"{'='*70}")
-    
-    try:
-        ergast = Ergast()
-        standings = ergast.get_driver_standings(Config.SEASON)
-        
-        grid = {
-            'source': 'championship',
-            'season': Config.SEASON,
-            'positions': {}
-        }
-        
-        print(f"\nGrid Positions from Championship Order:")
-        print(f"{'-'*70}")
-        
-        for idx, driver in standings.content[0].iterrows():
-            driver_code = driver['Driver']['code']
-            position = int(driver['position'])
-            
-            grid['positions'][driver_code] = position
-            
-            if position <= 10:
-                print(f"  P{position:2d}  {driver_code:3s}  ({driver['points']} pts)")
-        
-        print(f"{'-'*70}")
-        print(f"✓ Grid positions extracted: {len(grid['positions'])} drivers")
-        
-        return grid
-        
-    except Exception as e:
-        print(f"❌ Error fetching championship: {e}")
+def _standings(season):
+    if not Config.RAW_RESULTS_FILE.exists():
+        return pd.Series(dtype=float)
+    raw = pd.read_csv(Config.RAW_RESULTS_FILE)
+    return raw[raw['Year'] == season].groupby('DriverCode')['Points'].sum()
+
+
+def _order_current_drivers(points, season):
+    drivers = season_data.load_drivers(season)
+    pts = drivers['DriverCode'].map(points).fillna(-1)
+    order = drivers.assign(_pts=pts).sort_values(
+        ['_pts', 'PreviousChampionships', 'DriverNumber'], ascending=[False, False, True])
+    return {code: i for i, code in enumerate(order['DriverCode'], 1)}
+
+
+def fetch_championship_grid(season=None):
+    """Standings from locally collected race results (Ergast is shut down)."""
+    season = season or Config.SEASON
+    points = _standings(season)
+    if points.empty:
+        print(f"⚠ No collected {season} results for championship order")
         return None
+    return {'source': 'championship', 'season': season,
+            'positions': _order_current_drivers(points, season)}
 
 
-def create_fallback_grid():
-    """Create fallback grid based on 2025 season end standings"""
-    
-    print(f"\n{'='*70}")
-    print("CREATING FALLBACK GRID (2025 STANDINGS)")
-    print(f"{'='*70}")
-    
-    # 2025 season end approximate standings (adjust as needed)
-    fallback_order = [
-        'NOR', 'VER', 'LEC', 'PIA', 'HAM', 'RUS', 'SAI', 'PER',
-        'ALO', 'GAS', 'HUL', 'STR', 'OCO', 'ALB', 'BOT', 'LAW',
-        'HAD', 'BEA', 'COL', 'BOR', 'ANT', 'LIN'
-    ]
-    
-    grid = {
-        'source': 'fallback_2025',
-        'positions': {}
-    }
-    
-    for position, driver_code in enumerate(fallback_order, start=1):
-        grid['positions'][driver_code] = position
-    
-    print(f"✓ Fallback grid created: {len(grid['positions'])} drivers")
-    
-    return grid
+def create_fallback_grid(season=None):
+    """Previous season's final standings (current lineup), else reference order."""
+    season = season or Config.SEASON
+    points = _standings(season - 1)
+    source = f'fallback_{season - 1}_standings' if not points.empty else 'fallback_reference'
+    return {'source': source, 'season': season, 'positions': _order_current_drivers(points, season)}
 
 
-# ==================== GRID MANAGEMENT ====================
-def save_default_grid(grid):
-    """Save grid as default for predictions"""
-    
-    print(f"\n{'='*70}")
-    print("SAVING DEFAULT GRID")
-    print(f"{'='*70}")
-    
-    # Ensure data directory exists
-    Config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-    
-    # Add metadata
+def save_default_grid(grid, path=DEFAULT_GRID_FILE):
+    path.parent.mkdir(parents=True, exist_ok=True)
     grid['updated_at'] = datetime.now().isoformat()
-    
-    # Save to file
-    with open(Config.DEFAULT_GRID_FILE, 'w') as f:
-        json.dump(grid, f, indent=2)
-    
-    print(f"✓ Default grid saved: {Config.DEFAULT_GRID_FILE}")
-    print(f"✓ Source: {grid['source']}")
-    print(f"✓ Drivers: {len(grid['positions'])}")
-    
-    # Also save to app data directory for Flask
-    app_data_dir = Config.PROJECT_ROOT / 'app' / 'data'
-    if app_data_dir.exists():
-        app_grid_file = app_data_dir / 'default_grid.json'
-        with open(app_grid_file, 'w') as f:
-            json.dump(grid, f, indent=2)
-        print(f"✓ Also saved to app: {app_grid_file}")
+    path.write_text(json.dumps(grid, indent=2))
+    print(f"✓ Default grid saved: {path} ({grid['source']}, {len(grid['positions'])} drivers)")
 
 
-def load_default_grid():
-    """Load saved default grid"""
-    
-    if not Config.DEFAULT_GRID_FILE.exists():
+def load_default_grid(path=DEFAULT_GRID_FILE):
+    if not path.exists():
         print("⚠ No default grid file found")
         return None
-    
-    with open(Config.DEFAULT_GRID_FILE, 'r') as f:
-        grid = json.load(f)
-    
-    print(f"\nLoaded Default Grid:")
-    print(f"  Source: {grid['source']}")
-    print(f"  Updated: {grid.get('updated_at', 'Unknown')}")
-    print(f"  Drivers: {len(grid['positions'])}")
-    
+    grid = json.loads(path.read_text())
+    print(f"Default grid: source={grid['source']} updated={grid.get('updated_at')} "
+          f"drivers={len(grid['positions'])}")
     return grid
 
 
-def auto_fetch_grid(race_number):
-    """Automatically fetch best available grid"""
-    
-    print(f"\n{'='*70}")
-    print(f"AUTO-DETECTING BEST GRID SOURCE - RACE {race_number}")
-    print(f"{'='*70}")
-    
-    # Try qualifying first (most accurate)
-    print("\n1. Trying qualifying results...")
-    grid = fetch_qualifying_grid(race_number)
-    
-    if grid:
-        print("✓ Using qualifying grid")
-        return grid
-    
-    # Try previous race
-    print("\n2. Trying previous race results...")
-    grid = fetch_previous_race_grid(race_number)
-    
-    if grid:
-        print("✓ Using previous race grid")
-        return grid
-    
-    # Try championship standings
-    print("\n3. Trying championship standings...")
-    grid = fetch_championship_grid()
-    
-    if grid:
-        print("✓ Using championship grid")
-        return grid
-    
-    # Last resort: fallback
-    print("\n4. Using fallback grid...")
-    grid = create_fallback_grid()
-    
-    return grid
+def auto_fetch_grid(race_number, season=None):
+    return (fetch_qualifying_grid(race_number, season)
+            or fetch_previous_race_grid(race_number, season)
+            or fetch_championship_grid(season)
+            or create_fallback_grid(season))
 
 
-# ==================== MAIN ====================
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description='Manage default grid positions')
-    parser.add_argument('--race-number', type=int, help='Race number for grid')
-    parser.add_argument('--from-quali', action='store_true', help='Use qualifying results')
-    parser.add_argument('--from-prev-race', action='store_true', help='Use previous race results')
-    parser.add_argument('--from-championship', action='store_true', help='Use championship order')
-    parser.add_argument('--auto', action='store_true', help='Auto-detect best source')
-    parser.add_argument('--show', action='store_true', help='Show current default grid')
-    
-    args = parser.parse_args()
-    
-    print(f"\n{'='*70}")
-    print("F1 RACE PREDICTOR - GRID MANAGER")
-    print(f"{'='*70}")
-    print(f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-    
-    # Show current grid
+    parser.add_argument('--season', type=int, default=Config.SEASON)
+    parser.add_argument('--race-number', type=int)
+    parser.add_argument('--from-quali', action='store_true')
+    parser.add_argument('--from-prev-race', action='store_true')
+    parser.add_argument('--from-championship', action='store_true')
+    parser.add_argument('--auto', action='store_true')
+    parser.add_argument('--show', action='store_true')
+    args = parser.parse_args(argv)
+
     if args.show:
         load_default_grid()
-        return
-    
-    # Require race number for fetching
-    if not args.race_number and not args.from_championship:
-        print("\n❌ Please specify --race-number or use --show")
-        return
-    
-    # Fetch grid based on source
-    grid = None
-    
-    if args.from_quali:
-        grid = fetch_qualifying_grid(args.race_number)
+        return 0
+    if args.from_championship:
+        grid = fetch_championship_grid(args.season) or create_fallback_grid(args.season)
+    elif not args.race_number:
+        print("❌ Please specify --race-number (or --from-championship / --show)")
+        return 2
+    elif args.from_quali:
+        grid = fetch_qualifying_grid(args.race_number, args.season)
     elif args.from_prev_race:
-        grid = fetch_previous_race_grid(args.race_number)
-    elif args.from_championship:
-        grid = fetch_championship_grid()
+        grid = fetch_previous_race_grid(args.race_number, args.season)
     elif args.auto:
-        grid = auto_fetch_grid(args.race_number)
+        grid = auto_fetch_grid(args.race_number, args.season)
     else:
-        print("\n❌ Please specify grid source (--from-quali, --from-prev-race, --auto)")
-        return
-    
+        print("❌ Please specify a grid source (--from-quali, --from-prev-race, --auto)")
+        return 2
     if grid is None:
-        print("\n❌ Failed to fetch grid")
-        return
-    
-    # Save as default
+        print("❌ Failed to fetch grid")
+        return 1
     save_default_grid(grid)
-    
-    print(f"\n{'='*70}")
-    print("GRID MANAGER COMPLETE")
-    print(f"{'='*70}")
-    print("✓ Default grid updated")
-    print("✓ Ready for predictions")
-    print(f"{'='*70}\n")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

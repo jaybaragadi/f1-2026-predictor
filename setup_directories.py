@@ -10,7 +10,7 @@ def create_directories():
     """Create all necessary project directories"""
     
     print("\n" + "="*70)
-    print("🏎️  F1 2026 PREDICTOR - DIRECTORY SETUP")
+    print("🏎️  F1 RACE PREDICTOR - DIRECTORY SETUP")
     print("="*70 + "\n")
     
     # Get project root directory

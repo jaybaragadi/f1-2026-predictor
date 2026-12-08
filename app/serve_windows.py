@@ -19,7 +19,7 @@ sys.path.insert(0, str(project_root))
 os.chdir(project_root)
 
 print("\n" + "="*70)
-print("🏎️  F1 2026 Race Predictor - Production Mode (Windows)")
+print("🏎️  F1 Race Predictor - Production Mode (Windows)")
 print("="*70)
 print(f"\n📁 Working directory: {os.getcwd()}")
 print(f"📁 Project root: {project_root}")
@@ -31,9 +31,10 @@ if __name__ == '__main__':
     from waitress import serve
     
     print("\n✓ Starting production server with Waitress...")
-    print("✓ Server will run on: http://localhost:5000")
+    port = int(os.getenv('PORT', 5000))
+    print(f"✓ Server will run on: http://localhost:{port}")
     print("✓ Press Ctrl+C to stop\n")
     print("="*70 + "\n")
     
     # Serve with waitress (production-ready for Windows)
-    serve(app, host='0.0.0.0', port=5000, threads=4)
+    serve(app, host='0.0.0.0', port=port, threads=4)

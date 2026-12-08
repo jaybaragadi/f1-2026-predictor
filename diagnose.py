@@ -1,40 +1,38 @@
-import pandas as pd
+"""Quick health check of data, reference files and model artifacts for Config.SEASON."""
+
+import sys
 from pathlib import Path
 
-print("\n🔍 DIAGNOSTIC CHECK\n")
+import pandas as pd
 
-# Check training data
-training_file = Path("data/processed/f1_training_dataset.csv")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-if training_file.exists():
-    df = pd.read_csv(training_file)
-    print(f"✓ Training data found: {len(df)} rows")
-    print(f"\n📊 Columns ({len(df.columns)}):")
-    for col in df.columns:
-        print(f"  - {col}")
-    
-    # Check for required columns
-    required = ["DriverCode", "Position", "Team", "RaceName"]
-    print(f"\n✅ Required columns check:")
-    for col in required:
-        if col in df.columns:
-            print(f"  ✓ {col}")
-        else:
-            print(f"  ❌ {col} MISSING!")
-    
-    # Check sample data
-    if "DriverCode" in df.columns:
-        print(f"\n📝 Sample DriverCodes:")
-        print(f"  {df['DriverCode'].unique()[:10]}")
-else:
-    print("❌ Training data NOT FOUND!")
-    print(f"   Expected: {training_file}")
+from config import Config, available_seasons, get_reference_path  # noqa: E402
 
-# Check reference data
-ref_file = Path("data/reference/2026_drivers.csv")
-if ref_file.exists():
-    drivers = pd.read_csv(ref_file)
-    print(f"\n✓ 2026 drivers found: {len(drivers)} drivers")
-    print(f"  Sample codes: {drivers['DriverCode'].head().tolist()}")
-else:
-    print("\n❌ 2026 drivers NOT FOUND!")
+print(f"\n🔍 DIAGNOSTIC CHECK — target season {Config.SEASON} "
+      f"(history {Config.YEARS_TO_COLLECT}, reference seasons {available_seasons()})\n")
+
+for label, path, required in [
+    ("Raw results", Config.RAW_RESULTS_FILE, ["Year", "Round", "RaceName", "DriverCode", "Team",
+                                              "GridPosition", "Position", "Points", "Status"]),
+    ("Features", Config.FEATURES_FILE, ["DriverCode", "Position", "Team", "Circuit", "Date"]),
+]:
+    if not path.exists():
+        print(f"❌ {label} NOT FOUND: {path}")
+        continue
+    df = pd.read_csv(path)
+    missing = [c for c in required if c not in df.columns]
+    seasons = sorted(df["Year"].unique().tolist()) if "Year" in df.columns else []
+    print(f"{'✓' if not missing else '❌'} {label}: {len(df)} rows, seasons {seasons}"
+          + (f", missing columns {missing}" if missing else ""))
+
+for kind in ("drivers", "teams", "calendar"):
+    path = get_reference_path(Config.SEASON, kind)
+    if path.exists():
+        print(f"✓ {path.name}: {len(pd.read_csv(path))} rows")
+    else:
+        print(f"❌ {path.name} NOT FOUND — run: python season_data.py rollover --season {Config.SEASON}")
+
+for name in ("f1_race_predictor_model.pkl", "feature_columns.pkl", "model_metadata.json"):
+    path = Config.MODEL_DIR / name
+    print(f"{'✓' if path.exists() else '❌'} model/{name}")

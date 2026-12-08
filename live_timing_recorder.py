@@ -8,7 +8,10 @@ from fastf1 import livetiming
 import argparse
 from datetime import datetime
 from pathlib import Path
-import time
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from config import Config  # noqa: E402
 
 def record_session(year, race_round, session_type='R'):
     """
@@ -17,9 +20,9 @@ def record_session(year, race_round, session_type='R'):
     Parameters:
     -----------
     year : int
-        Season year (e.g., 2026)
+        Season year (e.g., Config.SEASON)
     race_round : int
-        Race round number (1-24)
+        Race round number
     session_type : str
         'FP1', 'FP2', 'FP3', 'Q', 'S' (sprint), 'R' (race)
     """
@@ -33,7 +36,7 @@ def record_session(year, race_round, session_type='R'):
     filename = recordings_dir / f"{year}_R{race_round}_{session_type}_{timestamp}.jsonl"
     
     print(f"\n{'='*70}")
-    print(f"🔴 LIVE TIMING RECORDER")
+    print("🔴 LIVE TIMING RECORDER")
     print(f"{'='*70}")
     print(f"Year: {year}")
     print(f"Round: {race_round}")
@@ -85,13 +88,13 @@ def load_from_recording(recording_file):
     fastf1.core.Session
     """
     
-    print(f"\n📂 Loading session from recording...")
+    print("\n📂 Loading session from recording...")
     print(f"   File: {recording_file}")
     
     # Load the session from local file
     session = fastf1.core.Session.load_from_file(recording_file)
     
-    print(f"✅ Session loaded successfully!")
+    print("✅ Session loaded successfully!")
     print(f"   Event: {session.event['EventName']}")
     print(f"   Session: {session.name}")
     print(f"   Laps: {len(session.laps)}")
@@ -107,7 +110,7 @@ def quick_analysis(recording_file):
     session = load_from_recording(recording_file)
     
     print(f"\n{'='*70}")
-    print(f"📊 QUICK ANALYSIS")
+    print("📊 QUICK ANALYSIS")
     print(f"{'='*70}\n")
     
     # Get results
@@ -174,8 +177,8 @@ def auto_record_race(year, race_round):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='FastF1 Live Timing Recorder')
     
-    parser.add_argument('--year', type=int, default=2026, help='Season year')
-    parser.add_argument('--round', type=int, required=True, help='Race round (1-24)')
+    parser.add_argument('--year', type=int, default=Config.SEASON, help='Season year (default: Config.SEASON)')
+    parser.add_argument('--round', type=int, required=True, help='Race round number')
     parser.add_argument('--session', type=str, default='R', 
                        choices=['FP1', 'FP2', 'FP3', 'Q', 'S', 'R'],
                        help='Session type (R=Race, Q=Quali, S=Sprint)')

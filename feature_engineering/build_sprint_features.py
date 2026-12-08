@@ -12,7 +12,7 @@ from pathlib import Path
 # Add parent directory to path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from config import RAW_DATA_DIR, PROCESSED_DATA_DIR, REFERENCE_DATA_DIR, YEAR_WEIGHTS
+from config import CURRENT_SEASON, RAW_DATA_DIR, PROCESSED_DATA_DIR, YEAR_WEIGHTS, get_reference_path
 
 
 def identify_sprint_races(df):
@@ -72,18 +72,18 @@ def build_sprint_training_dataset():
     print("Loading data files...")
     race_file = RAW_DATA_DIR / 'historical_race_results.csv'
     quali_file = RAW_DATA_DIR / 'historical_quali_results.csv'
-    drivers_file = REFERENCE_DATA_DIR / '2026_drivers.csv'
-    teams_file = REFERENCE_DATA_DIR / '2026_teams.csv'
+    drivers_file = get_reference_path(CURRENT_SEASON, 'drivers')
+    teams_file = get_reference_path(CURRENT_SEASON, 'teams')
     
     races = pd.read_csv(race_file)
     quali = pd.read_csv(quali_file)
-    drivers_2026 = pd.read_csv(drivers_file)
-    teams_2026 = pd.read_csv(teams_file)
+    season_drivers = pd.read_csv(drivers_file)
+    season_teams = pd.read_csv(teams_file)
     
     print(f"✓ Loaded {len(races)} race results")
     print(f"✓ Loaded {len(quali)} qualifying results")
-    print(f"✓ Loaded {len(drivers_2026)} 2026 drivers")
-    print(f"✓ Loaded {len(teams_2026)} 2026 teams")
+    print(f"✓ Loaded {len(season_drivers)} {CURRENT_SEASON} drivers")
+    print(f"✓ Loaded {len(season_teams)} {CURRENT_SEASON} teams")
     
     # Show available columns
     print(f"\n📊 Available columns:")
@@ -228,7 +228,7 @@ def build_sprint_training_dataset():
     print("   • Qualifying pace weighted 1.5x (vs 1.0x in main model)")
     print("   • Overtaking ability weighted 2.0x (vs 1.0x in main model)")
     print("   • First lap performance tracked separately")
-    print("   • Will improve significantly after 2026 sprint races")
+    print(f"   • Will improve significantly after {CURRENT_SEASON} sprint races")
     
     print("\n" + "="*70)
     print("✅ Proceed to Sprint Model Training")
