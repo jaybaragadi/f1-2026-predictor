@@ -1,463 +1,259 @@
 """
-Enhanced F1 Model Training - Compatible with Existing Repository
-================================================================
+F1 race model training (leak-free, temporal validation).
 
-Enhancements:
-- Overfitting/underfitting detection
-- Hyperparameter tuning (optional, can disable for speed)
-- Learning curves
-- Feature selection
-- Cross-validation
-- Detailed metrics
-
-Compatible with existing data files:
-- data/processed/f1_training_dataset.csv OR
-- data/processed/race_results_with_features.csv
+* Rows are sorted chronologically; the hold-out test set is the most recent
+  ``Config.TEST_SIZE`` fraction of *races* (never a random split).
+* Imputation (training medians) and scaling live inside a sklearn ``Pipeline``
+  fitted on the training split only and serialized with the model.
+* Hyperparameter search, stacking and cross-validation all use forward-chaining
+  folds over races (``RaceTimeSeriesSplit``, a grouped ``TimeSeriesSplit``).
 
 Usage: python model/train_model.py
+Env:   F1_FAST_TRAIN=1 (small/fast models), F1_TUNE_HYPERPARAMETERS=0 (skip search)
 """
 
-import sys
 import json
-import pickle
+import math
+import sys
 import warnings
-from pathlib import Path
 from datetime import datetime
+from pathlib import Path
 
+import joblib
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import cross_val_score, GridSearchCV
-from sklearn.preprocessing import StandardScaler
-from sklearn.linear_model import Ridge, Lasso
-from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor, StackingRegressor
-from xgboost import XGBRegressor
+from sklearn.base import clone
+from sklearn.ensemble import GradientBoostingRegressor, RandomForestRegressor
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import Lasso, Ridge
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import GridSearchCV
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+from xgboost import XGBRegressor
 
-warnings.filterwarnings('ignore')
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-# ==================== CONFIGURATION ====================
-class Config:
-    # Paths (auto-detect from script location)
-    SCRIPT_DIR = Path(__file__).parent
-    PROJECT_ROOT = SCRIPT_DIR.parent
-    DATA_DIR = PROJECT_ROOT / 'data'
-    PROCESSED_DIR = DATA_DIR / 'processed'
-    MODEL_DIR = SCRIPT_DIR / 'saved_models'
-    RESULTS_DIR = SCRIPT_DIR / 'training_results'
-    
-    # Training data — prefer the clean leak-free feature CSV first
-    POSSIBLE_DATA_FILES = [
-        PROCESSED_DIR / 'f1_race_features.csv',       # built by build_features.py (canonical)
-        PROCESSED_DIR / 'f1_training_dataset.csv',
-        PROCESSED_DIR / 'race_results_with_features.csv',
-    ]
-    
-    # Model settings
-    TEST_SIZE = 0.2
-    RANDOM_STATE = 42
-    CV_FOLDS = 5
-    
-    # Overfitting detection (set False to disable)
-    CHECK_OVERFITTING = True
-    MAX_TRAIN_TEST_GAP = 0.15  # 15% gap threshold
-    
-    # Hyperparameter tuning (set False for faster training)
-    TUNE_HYPERPARAMETERS = True  # Enabled for better generalisation
-    
-    # Feature selection (set True to reduce overfitting)
-    USE_FEATURE_SELECTION = False
+from config import Config  # noqa: E402
+from feature_engineering.build_features import RACE_KEY, feature_columns  # noqa: E402
+from model.ensemble import RaceTimeSeriesSplit, TemporalStackingRegressor  # noqa: E402
+
+warnings.filterwarnings('ignore', category=UserWarning)
+
+TARGET = 'Position'
+MODEL_FILE = 'f1_race_predictor_model.pkl'
+FEATURES_FILE = 'feature_columns.pkl'
+METADATA_FILE = 'model_metadata.json'
 
 
-# ==================== DATA LOADING ====================
-def find_training_data():
-    """Find training data file"""
-    for filepath in Config.POSSIBLE_DATA_FILES:
-        if filepath.exists():
-            return filepath
-    return None
+def _cv_folds():
+    return 3 if Config.FAST_TRAIN else Config.CV_FOLDS
 
 
-def load_data():
-    """Load training data"""
-    print("\n" + "="*70)
-    print("🏎️  F1 2026 RACE PREDICTOR - ENHANCED TRAINING")
-    print("="*70)
-    
-    data_file = find_training_data()
-    
-    if data_file is None:
-        print("\n❌ Error: Training data not found!")
-        print("\nSearched for:")
-        for f in Config.POSSIBLE_DATA_FILES:
-            print(f"  - {f}")
-        print("\nRun feature engineering first:")
-        print("  python feature_engineering/build_features.py")
-        sys.exit(1)
-    
-    print(f"\nLoading data from: {data_file.name}")
-    df = pd.read_csv(data_file)
-    print(f"✓ Loaded {len(df)} training samples")
-    
+# ==================== DATA ====================
+def load_data(path=None):
+    path = Path(path or Config.FEATURES_FILE)
+    if not path.exists():
+        sys.exit(f"❌ Training data not found: {path}\nRun: python feature_engineering/build_features.py")
+    df = pd.read_csv(path)
+    print(f"✓ Loaded {len(df)} rows from {path.name}")
     return df
 
 
-# ==================== FEATURE PREPARATION ====================
 def prepare_features(df):
-    """Prepare features for training"""
-    print("\nPreparing features...")
-    
-    # Target
-    target = 'Position'
-    
-    # Columns to exclude — IDs, targets, and raw leaky values
-    # 'Points'           — per-race points earned (directly reveals finishing position)
-    # 'PositionsGained'  — GridPosition minus Position (uses target)
-    # 'DriverNumber'     — identifier, not a predictive feature
-    # 'RacePaceVsQuali'  — Position / (GridPosition+1), uses target
-    exclude_cols = [
-        target, 'Points', 'PositionsGained', 'DriverNumber',
-        'DriverCode', 'Team', 'TeamName', 'Circuit',
-        'Date', 'RaceName', 'Year', 'Round', 'Season', 'Status',
-        'Driver', 'DriverName', 'RacePaceVsQuali',
+    """Sort chronologically; return X (NaNs kept), y, feature names, race groups, sorted df."""
+    df = df.copy()
+    df[RACE_KEY] = pd.to_datetime(df[RACE_KEY])
+    df = df.sort_values([RACE_KEY, 'DriverCode']).reset_index(drop=True)
+    cols = feature_columns(df)
+    X = df[cols].astype(float)
+    y = df[TARGET].astype(float)
+    groups = df[RACE_KEY].astype('int64').to_numpy()
+    return X, y, cols, groups, df
+
+
+def temporal_train_test_split(groups, test_size=None):
+    """Hold out the most recent races. Returns (train_idx, test_idx)."""
+    test_size = Config.TEST_SIZE if test_size is None else test_size
+    races = pd.unique(groups)  # already chronological
+    n_test = max(1, math.ceil(len(races) * test_size))
+    test_races = set(races[-n_test:])
+    is_test = np.isin(groups, list(test_races))
+    return np.flatnonzero(~is_test), np.flatnonzero(is_test)
+
+
+# ==================== MODELS ====================
+def _preprocess_steps():
+    return [
+        ('imputer', SimpleImputer(strategy='median', keep_empty_features=True)),
+        ('scaler', StandardScaler()),
     ]
-    
-    # Get numeric feature columns
-    feature_cols = [col for col in df.columns if col not in exclude_cols]
-    numeric_cols = df[feature_cols].select_dtypes(include=[np.number]).columns.tolist()
-    
-    print(f"✓ Features: {len(numeric_cols)}")
-    
-    # Check for track-specific features
-    track_features = [col for col in numeric_cols if 'track' in col.lower() or 'circuit' in col.lower()]
-    if track_features:
-        print(f"✓ Track-specific features detected: {len(track_features)}")
-        print("  🏁 Model will be track-aware!")
-    
-    X = df[numeric_cols].copy()
-    y = df[target].copy()
-    
-    # Handle NaN
-    X.fillna(X.median(), inplace=True)
-    
-    return X, y, numeric_cols
 
 
-# ==================== MODEL TRAINING ====================
-def get_models(tune=False, X_train=None, y_train=None):
-    """Get base models (with or without tuning)"""
-    
-    if tune and X_train is not None and y_train is not None:
-        print("\n" + "="*70)
-        print("HYPERPARAMETER TUNING (This may take 10-15 minutes)")
-        print("="*70)
-        
-        # XGBoost tuning
-        print("\nTuning XGBoost...")
-        xgb_params = {
-            'max_depth': [3, 5, 7],
-            'learning_rate': [0.01, 0.05, 0.1],
-            'n_estimators': [100, 200]
-        }
-        xgb_grid = GridSearchCV(
-            XGBRegressor(random_state=Config.RANDOM_STATE),
-            xgb_params, cv=3, scoring='r2', n_jobs=-1, verbose=0
-        )
-        xgb_grid.fit(X_train, y_train)
-        xgb_model = xgb_grid.best_estimator_
-        print(f"  ✓ Best R²: {xgb_grid.best_score_:.4f}")
-        
-        # RandomForest tuning
-        print("\nTuning RandomForest...")
-        rf_params = {
-            'n_estimators': [100, 200],
-            'max_depth': [10, 20, None],
-            'min_samples_split': [2, 5]
-        }
-        rf_grid = GridSearchCV(
-            RandomForestRegressor(random_state=Config.RANDOM_STATE),
-            rf_params, cv=3, scoring='r2', n_jobs=-1, verbose=0
-        )
-        rf_grid.fit(X_train, y_train)
-        rf_model = rf_grid.best_estimator_
-        print(f"  ✓ Best R²: {rf_grid.best_score_:.4f}")
-        
-        models = {
-            'ridge': Ridge(alpha=10.0),
-            'lasso': Lasso(alpha=1.0),
-            'xgboost': xgb_model,
-            'gb': GradientBoostingRegressor(n_estimators=200, max_depth=5, learning_rate=0.05, random_state=Config.RANDOM_STATE),
-            'rf': rf_model
-        }
-    else:
-        # Default models (fast training)
-        models = {
-            'ridge': Ridge(alpha=10.0),
-            'lasso': Lasso(alpha=1.0),
-            'xgboost': XGBRegressor(n_estimators=200, max_depth=5, learning_rate=0.05, random_state=Config.RANDOM_STATE),
-            'gb': GradientBoostingRegressor(n_estimators=200, max_depth=5, learning_rate=0.05, random_state=Config.RANDOM_STATE),
-            'rf': RandomForestRegressor(n_estimators=200, max_depth=20, random_state=Config.RANDOM_STATE)
-        }
-    
-    return models
-
-
-def train_model(X_train, y_train, X_test, y_test, feature_names):
-    """Train stacking ensemble"""
-    
-    print("\n" + "="*70)
-    print("MODEL TRAINING")
-    print("="*70)
-    
-    # Get models
-    if Config.TUNE_HYPERPARAMETERS:
-        models = get_models(tune=True, X_train=X_train, y_train=y_train)
-    else:
-        print("\nUsing default hyperparameters (faster training)")
-        models = get_models()
-    
-    # Train XGBoost separately to get feature importance
-    print("\nTraining XGBoost for feature importance...")
-    models['xgboost'].fit(X_train, y_train)
-    feature_importance = dict(zip(feature_names, models['xgboost'].feature_importances_))
-    
-    # Create ensemble
-    print("\nBuilding stacking ensemble...")
-    estimators = [
-        ('ridge', models['ridge']),
-        ('lasso', models['lasso']),
-        ('xgboost', models['xgboost']),
-        ('gb', models['gb']),
-        ('rf', models['rf'])
-    ]
-    
-    ensemble = StackingRegressor(
-        estimators=estimators,
-        final_estimator=Ridge(alpha=10.0),
-        cv=Config.CV_FOLDS
+def _tune(estimator, grid, X, y, groups, name):
+    pipe = Pipeline(_preprocess_steps() + [('est', estimator)])
+    search = GridSearchCV(
+        pipe, {f'est__{k}': v for k, v in grid.items()},
+        cv=list(RaceTimeSeriesSplit(_cv_folds()).split(X, y, groups)),
+        scoring='r2', n_jobs=-1,
     )
-    
-    print("  Base models: Ridge, Lasso, XGBoost, GradientBoosting, RandomForest")
-    print("  Final estimator: Ridge")
-    print("\nTraining ensemble...")
-    ensemble.fit(X_train, y_train)
-    print("✓ Training complete")
-    
-    return ensemble, feature_importance
+    search.fit(X, y)
+    print(f"  ✓ {name}: best temporal-CV R² {search.best_score_:.4f} {search.best_params_}")
+    return search.best_estimator_.named_steps['est']
 
 
-# ==================== EVALUATION ====================
-def evaluate_model(model, X_train, y_train, X_test, y_test, feature_importance):
-    """Comprehensive evaluation"""
-    
-    print("\n" + "="*70)
-    print("MODEL EVALUATION")
-    print("="*70)
-    
-    # Predictions
-    train_pred = model.predict(X_train)
-    test_pred = model.predict(X_test)
-    
-    # Metrics
-    train_mae = mean_absolute_error(y_train, train_pred)
-    train_rmse = np.sqrt(mean_squared_error(y_train, train_pred))
-    train_r2 = r2_score(y_train, train_pred)
-    
-    test_mae = mean_absolute_error(y_test, test_pred)
-    test_rmse = np.sqrt(mean_squared_error(y_test, test_pred))
-    test_r2 = r2_score(y_test, test_pred)
-    
-    print("\nTRAINING SET:")
-    print(f"  MAE:  {train_mae:.3f} positions")
-    print(f"  RMSE: {train_rmse:.3f} positions")
-    print(f"  R²:   {train_r2:.3f}")
-    
-    print("\nTEST SET:")
-    print(f"  MAE:  {test_mae:.3f} positions")
-    print(f"  RMSE: {test_rmse:.3f} positions")
-    print(f"  R²:   {test_r2:.3f}")
-    
-    # Cross-validation
-    cv_scores = cross_val_score(model, X_train, y_train, cv=Config.CV_FOLDS, scoring='r2', n_jobs=-1)
-    print(f"\nCV R² (mean ± std): {cv_scores.mean():.3f} ± {cv_scores.std():.3f}")
-    
-    # Accuracy within N positions
-    def accuracy_within_n(y_true, y_pred, n):
-        return np.mean(np.abs(y_true - y_pred) <= n) * 100
-    
-    print("\nPREDICTION ACCURACY:")
-    for n in [1, 2, 3]:
-        train_acc = accuracy_within_n(y_train, train_pred, n)
-        test_acc = accuracy_within_n(y_test, test_pred, n)
-        print(f"  Within ±{n} position(s):")
-        print(f"    Train: {train_acc:.1f}%")
-        print(f"    Test:  {test_acc:.1f}%")
-    
-    # Overfitting check
-    if Config.CHECK_OVERFITTING:
-        gap = train_r2 - test_r2
-        print("\n" + "="*70)
-        print("OVERFITTING CHECK")
-        print("="*70)
-        print(f"Train R²: {train_r2:.3f}")
-        print(f"Test R²:  {test_r2:.3f}")
-        print(f"Gap:      {gap:.3f}")
-        
-        if gap > Config.MAX_TRAIN_TEST_GAP:
-            print(f"⚠ WARNING: Potential overfitting (gap > {Config.MAX_TRAIN_TEST_GAP})")
-            print("  Consider: Enable feature selection or add more data")
-        else:
-            print("✓ No significant overfitting detected")
-    
-    # Feature importance
-    print("\n" + "="*70)
-    print("FEATURE IMPORTANCE ANALYSIS")
-    print("="*70)
-    
-    top_features = sorted(feature_importance.items(), key=lambda x: x[1], reverse=True)[:15]
-    
-    print("\nTop 15 Most Important Features:")
-    print("-"*70)
-    for feat, imp in top_features:
-        bar_length = int(imp * 100)
-        bar = "█" * bar_length
-        print(f"{feat:35s} {bar} {imp:.4f}")
-    
-    # Track-specific features
-    track_features = {k: v for k, v in feature_importance.items() if 'track' in k.lower() or 'circuit' in k.lower()}
-    if track_features:
-        print("\n🏁 Track-Specific Features:")
-        print("-"*70)
-        for feat, imp in sorted(track_features.items(), key=lambda x: x[1], reverse=True):
-            print(f"  {feat:35s} Importance: {imp:.4f}")
-        print(f"\n  Total track feature importance: {sum(track_features.values())*100:.2f}%")
-        print("  💡 Higher = More circuit-aware predictions!")
-    
+def get_models(tune=False, X_train=None, y_train=None, groups=None):
+    rs = Config.RANDOM_STATE
+    n_trees = 50 if Config.FAST_TRAIN else 200
+    xgb = XGBRegressor(n_estimators=n_trees, max_depth=5, learning_rate=0.05, random_state=rs, n_jobs=1)
+    rf = RandomForestRegressor(n_estimators=n_trees, max_depth=20, random_state=rs, n_jobs=1)
+    if tune and X_train is not None:
+        print("\nHyperparameter tuning (temporal CV)...")
+        xgb = _tune(xgb, {'max_depth': [3, 5, 7], 'learning_rate': [0.01, 0.05, 0.1],
+                          'n_estimators': [100, 200]}, X_train, y_train, groups, 'XGBoost')
+        rf = _tune(rf, {'n_estimators': [100, 200], 'max_depth': [10, 20, None],
+                        'min_samples_split': [2, 5]}, X_train, y_train, groups, 'RandomForest')
     return {
-        'train': {'mae': train_mae, 'rmse': train_rmse, 'r2': train_r2},
-        'test': {'mae': test_mae, 'rmse': test_rmse, 'r2': test_r2},
-        'cv': {'mean_r2': cv_scores.mean(), 'std_r2': cv_scores.std()},
-        'accuracy_2pos': accuracy_within_n(y_test, test_pred, 2)
+        'ridge': Ridge(alpha=10.0),
+        'lasso': Lasso(alpha=1.0),
+        'xgboost': xgb,
+        'gb': GradientBoostingRegressor(n_estimators=n_trees, max_depth=5, learning_rate=0.05, random_state=rs),
+        'rf': rf,
     }
 
 
-# ==================== SAVE MODEL ====================
-def save_model(model, scaler, feature_cols, metrics, feature_importance):
-    """Save model and metadata"""
-    
-    print("\n" + "="*70)
-    print("SAVING MODEL")
-    print("="*70)
-    
-    Config.MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    Config.RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    
-    # Save model
-    model_path = Config.MODEL_DIR / 'f1_race_predictor_model.pkl'
-    with open(model_path, 'wb') as f:
-        pickle.dump(model, f)
-    print(f"✓ Model: {model_path}")
-    
-    # Save scaler
-    scaler_path = Config.MODEL_DIR / 'scaler.pkl'
-    with open(scaler_path, 'wb') as f:
-        pickle.dump(scaler, f)
-    print(f"✓ Scaler: {scaler_path}")
-    
-    # Save features
-    features_path = Config.MODEL_DIR / 'feature_columns.pkl'
-    with open(features_path, 'wb') as f:
-        pickle.dump(feature_cols, f)
-    print(f"✓ Features: {features_path}")
-    
-    # Save metadata
+def build_pipeline(models):
+    stack = TemporalStackingRegressor(
+        estimators=list(models.items()), final_estimator=Ridge(alpha=10.0), n_splits=_cv_folds()
+    )
+    pipe = Pipeline(_preprocess_steps() + [('model', stack)])
+    pipe.set_output(transform='pandas')
+    return pipe
+
+
+def train_model(X_train, y_train, groups_train, feature_names, tune=None):
+    tune = (Config.TUNE_HYPERPARAMETERS and not Config.FAST_TRAIN) if tune is None else tune
+    models = get_models(tune, X_train, y_train, groups_train)
+    pipeline = build_pipeline(models)
+    print("\nTraining stacking ensemble (Ridge, Lasso, XGBoost, GB, RF -> Ridge)...")
+    pipeline.fit(X_train, y_train, model__groups=groups_train)
+    xgb = pipeline.named_steps['model'].named_estimators_['xgboost']
+    importance = dict(zip(feature_names, map(float, xgb.feature_importances_)))
+    return pipeline, importance
+
+
+# ==================== EVALUATION ====================
+def accuracy_within_n(y_true, y_pred, n):
+    return float(np.mean(np.abs(np.asarray(y_true) - np.asarray(y_pred)) <= n) * 100)
+
+
+def temporal_cv_scores(pipeline, X, y, groups, n_splits=None):
+    scores = []
+    for tr, te in RaceTimeSeriesSplit(n_splits or _cv_folds()).split(X, y, groups):
+        fold = clone(pipeline).fit(X.iloc[tr], y.iloc[tr], model__groups=groups[tr])
+        scores.append(r2_score(y.iloc[te], fold.predict(X.iloc[te])))
+    return np.array(scores)
+
+
+def evaluate_model(model, X_train, y_train, X_test, y_test, groups_train=None, feature_importance=None,
+                   run_cv=True):
+    train_pred = model.predict(X_train)
+    test_pred = model.predict(X_test)
+    metrics = {
+        'train': {'mae': mean_absolute_error(y_train, train_pred),
+                  'rmse': float(np.sqrt(mean_squared_error(y_train, train_pred))),
+                  'r2': r2_score(y_train, train_pred)},
+        'test': {'mae': mean_absolute_error(y_test, test_pred),
+                 'rmse': float(np.sqrt(mean_squared_error(y_test, test_pred))),
+                 'r2': r2_score(y_test, test_pred)},
+        'train_accuracy_2pos': accuracy_within_n(y_train, train_pred, 2),
+        'accuracy_2pos': accuracy_within_n(y_test, test_pred, 2),
+    }
+    if run_cv and groups_train is not None:
+        cv = temporal_cv_scores(model, X_train, y_train, groups_train)
+        metrics['cv'] = {'mean_r2': float(cv.mean()), 'std_r2': float(cv.std()), 'method': 'RaceTimeSeriesSplit'}
+    else:
+        metrics['cv'] = {'mean_r2': None, 'std_r2': None, 'method': None}
+
+    print("\nMODEL EVALUATION")
+    for split in ('train', 'test'):
+        m = metrics[split]
+        print(f"  {split:5s} MAE {m['mae']:.3f} | RMSE {m['rmse']:.3f} | R² {m['r2']:.3f}")
+    print(f"  ±2 accuracy: train {metrics['train_accuracy_2pos']:.1f}% | test {metrics['accuracy_2pos']:.1f}%")
+    if metrics['cv']['mean_r2'] is not None:
+        print(f"  Temporal CV R²: {metrics['cv']['mean_r2']:.3f} ± {metrics['cv']['std_r2']:.3f}")
+    gap = metrics['train']['r2'] - metrics['test']['r2']
+    if Config.CHECK_OVERFITTING and gap > Config.MAX_TRAIN_TEST_GAP:
+        print(f"  ⚠ Train/test R² gap {gap:.3f} > {Config.MAX_TRAIN_TEST_GAP}")
+    if feature_importance:
+        print("  Top features: " + ", ".join(
+            f"{k} ({v:.3f})" for k, v in sorted(feature_importance.items(), key=lambda x: -x[1])[:8]))
+    return metrics
+
+
+# ==================== SAVE ====================
+def save_model(model, feature_cols, metrics, feature_importance, model_dir=None, extra_metadata=None):
+    model_dir = Path(model_dir or Config.MODEL_DIR)
+    model_dir.mkdir(parents=True, exist_ok=True)
+    joblib.dump(model, model_dir / MODEL_FILE, compress=3)
+    joblib.dump(list(feature_cols), model_dir / FEATURES_FILE)
+    stale_scaler = model_dir / 'scaler.pkl'  # scaler now lives inside the pipeline
+    if stale_scaler.exists():
+        stale_scaler.unlink()
+
     metadata = {
         'training_date': datetime.now().isoformat(),
+        'season': Config.SEASON,
         'n_features': len(feature_cols),
         'test_accuracy': f"{metrics['accuracy_2pos']:.1f}%",
+        'train_accuracy': f"{metrics['train_accuracy_2pos']:.1f}%",
         'test_r2': metrics['test']['r2'],
         'test_mae': metrics['test']['mae'],
         'cv_r2_mean': metrics['cv']['mean_r2'],
         'cv_r2_std': metrics['cv']['std_r2'],
+        'cv_method': metrics['cv']['method'],
         'overfitting_gap': metrics['train']['r2'] - metrics['test']['r2'],
-        'feature_importance': {k: float(v) for k, v in sorted(feature_importance.items(), key=lambda x: x[1], reverse=True)[:20]}
+        'feature_importance': {k: float(v) for k, v in
+                               sorted(feature_importance.items(), key=lambda x: -x[1])[:20]},
     }
-    
-    metadata_path = Config.MODEL_DIR / 'model_metadata.json'
-    with open(metadata_path, 'w') as f:
-        json.dump(metadata, f, indent=2)
-    print(f"✓ Metadata: {metadata_path}")
-    
-    print("\n✅ All artifacts saved successfully!")
+    metadata.update(extra_metadata or {})
+    with open(model_dir / METADATA_FILE, 'w') as f:
+        json.dump(metadata, f, indent=2, default=str)
+    print(f"✓ Saved model artifacts to {model_dir}")
+    return metadata
 
 
-# ==================== MAIN ====================
+# ==================== ENTRY POINTS ====================
+def run_training(features_df, model_dir=None, save=True, tune=None, run_cv=True):
+    """Full temporal train/evaluate/save cycle. Returns a dict of artifacts + metrics."""
+    X, y, cols, groups, df = prepare_features(features_df)
+    train_idx, test_idx = temporal_train_test_split(groups)
+    X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
+    y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
+    g_train = groups[train_idx]
+    test_period = (df[RACE_KEY].iloc[test_idx].min(), df[RACE_KEY].iloc[test_idx].max())
+    print(f"✓ {len(cols)} features | train {len(train_idx)} rows | test {len(test_idx)} rows "
+          f"(most recent races, {test_period[0].date()} → {test_period[1].date()})")
+
+    model, importance = train_model(X_train, y_train, g_train, cols, tune=tune)
+    metrics = evaluate_model(model, X_train, y_train, X_test, y_test, g_train, importance, run_cv=run_cv)
+    if save:
+        save_model(model, cols, metrics, importance, model_dir, extra_metadata={
+            'n_train': int(len(train_idx)), 'n_test': int(len(test_idx)),
+            'test_period': [str(test_period[0].date()), str(test_period[1].date())],
+        })
+    return {
+        'model': model, 'feature_cols': cols, 'metrics': metrics, 'feature_importance': importance,
+        'X_train': X_train, 'y_train': y_train, 'X_test': X_test, 'y_test': y_test,
+        'groups_train': g_train,
+    }
+
+
 def main():
-    """Main training pipeline"""
-    
-    # Load data
-    df = load_data()
-    
-    # Prepare features
-    X, y, feature_cols = prepare_features(df)
-    
-    print(f"\nDataset shape: {X.shape}")
-    print(f"Train/test split: {int((1-Config.TEST_SIZE)*100)}% / {int(Config.TEST_SIZE*100)}% (TIME-BASED)")
-
-    # Time-based split: sort by date so the test set is always the most recent races.
-    # Random splitting causes temporal leakage — future races bleed into training.
-    if 'Date' in df.columns:
-        sorted_idx = df['Date'].argsort().values
-    elif 'Year' in df.columns:
-        sorted_idx = df['Year'].argsort().values
-    else:
-        sorted_idx = np.arange(len(df))
-
-    split_point = int(len(sorted_idx) * (1 - Config.TEST_SIZE))
-    train_idx = sorted_idx[:split_point]
-    test_idx = sorted_idx[split_point:]
-
-    X_train = X.iloc[train_idx]
-    X_test  = X.iloc[test_idx]
-    y_train = y.iloc[train_idx]
-    y_test  = y.iloc[test_idx]
-
-    print(f"✓ Train set: {len(X_train)} samples (oldest {int((1-Config.TEST_SIZE)*100)}%)")
-    print(f"✓ Test set: {len(X_test)} samples (most recent {int(Config.TEST_SIZE*100)}%)")
-    
-    # Scale
-    print("\nScaling features...")
-    scaler = StandardScaler()
-    X_train_scaled = scaler.fit_transform(X_train)
-    X_test_scaled = scaler.transform(X_test)
-    
-    X_train_scaled = pd.DataFrame(X_train_scaled, columns=feature_cols, index=X_train.index)
-    X_test_scaled = pd.DataFrame(X_test_scaled, columns=feature_cols, index=X_test.index)
-    print("✓ Features scaled")
-    
-    # Train
-    model, feature_importance = train_model(X_train_scaled, y_train, X_test_scaled, y_test, feature_cols)
-    
-    # Evaluate
-    metrics = evaluate_model(model, X_train_scaled, y_train, X_test_scaled, y_test, feature_importance)
-    
-    # Save
-    save_model(model, scaler, feature_cols, metrics, feature_importance)
-    
-    # Summary
-    print("\n" + "="*70)
-    print("✅ ENHANCED TRAINING COMPLETE!")
-    print("="*70)
-    print(f"✓ Model accuracy (±2): {metrics['accuracy_2pos']:.1f}%")
-    print(f"✓ Test R²: {metrics['test']['r2']:.3f}")
-    print(f"✓ Overfitting gap: {metrics['train']['r2'] - metrics['test']['r2']:.3f}")
-    if Config.CHECK_OVERFITTING and (metrics['train']['r2'] - metrics['test']['r2']) <= Config.MAX_TRAIN_TEST_GAP:
-        print("✓ Overfitting check: PASS")
-    print("="*70)
-    print("\n✅ Model ready for predictions!")
-    print("\nNext steps:")
-    print("  1. Run Flask app: python app/app.py")
-    print("  2. Visit: http://127.0.0.1:5001")
-    print("  3. Make predictions!\n")
+    print(f"F1 RACE PREDICTOR - TRAINING (target season {Config.SEASON})")
+    result = run_training(load_data())
+    print(f"\n✅ Done. Test ±2 accuracy {result['metrics']['accuracy_2pos']:.1f}%, "
+          f"test R² {result['metrics']['test']['r2']:.3f}")
 
 
 if __name__ == "__main__":

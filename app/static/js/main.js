@@ -1,4 +1,4 @@
-// F1 2026 Race Predictor - JavaScript (WITH DUPLICATE GRID HIGHLIGHTING)
+// F1 Race Predictor - JavaScript (WITH DUPLICATE GRID HIGHLIGHTING)
 
 // ==================== GLOBAL STATE ====================
 let appState = {
@@ -11,11 +11,14 @@ let appState = {
 const API_BASE = ''; // same-origin
 
 // ==================== CONFIG ====================
-const GRID_SIZE_DEFAULT = 22; // 11 teams, 22 drivers
+// Grid size follows the season's driver list (from /api/drivers).
+function gridSize() {
+  return appState.drivers.length || document.querySelectorAll('.grid-input').length;
+}
 
 // ==================== INITIALIZATION ====================
 document.addEventListener('DOMContentLoaded', () => {
-  console.log('🏎️ F1 2026 Race Predictor initialized');
+  console.log('🏎️ F1 Race Predictor initialized');
 
   checkModelStatus();
   loadRaces();
@@ -167,7 +170,7 @@ function populateGridInputs(drivers) {
         id="grid-${code}"
         data-driver-code="${code}"
         min="1"
-        max="${GRID_SIZE_DEFAULT}"
+        max="${drivers.length}"
         placeholder="Grid position"
       >
     `;
@@ -236,7 +239,7 @@ function validateGridInputs() {
   inputs.forEach(input => {
     const value = parseInt(input.value, 10);
     
-    if (!value || value < 1 || value > GRID_SIZE_DEFAULT) {
+    if (!value || value < 1 || value > gridSize()) {
       allFilled = false;
     } else {
       // Track positions

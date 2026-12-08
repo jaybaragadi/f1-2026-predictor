@@ -1,18 +1,55 @@
 """
-FastF1 Helpers - LAP-BASED DATA EXTRACTION
-Uses lap data instead of deprecated Ergast results
+FastF1 helpers for data collection (no Ergast: it has been shut down).
+
+Race results come from ``session.results`` when FastF1 provides classified
+positions, otherwise from lap data. Either way non-finishers are encoded with
+``utils.data_utils.encode_dnf_positions`` (DNF -> last classified + 1, IsDNF=1).
 """
+
+import sys
+import time
+import warnings
+from pathlib import Path
 
 import fastf1
 import pandas as pd
-import numpy as np
-import time
 from tqdm import tqdm
-import warnings
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from config import RAW_DATA_DIR  # noqa: E402
+from utils.data_utils import encode_dnf_positions, encode_grid_positions  # noqa: E402
+
 warnings.filterwarnings('ignore')
 
-# Enable FastF1 cache
-fastf1.Cache.enable_cache('cache')
+_CACHE_DIR = RAW_DATA_DIR / 'cache'
+_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+fastf1.Cache.enable_cache(str(_CACHE_DIR))
+
+RACE_COLUMNS = ['Year', 'RaceName', 'Round', 'DriverNumber', 'DriverCode', 'DriverName',
+                'Team', 'GridPosition', 'Position', 'Points', 'Status', 'IsDNF']
+
+
+def _results_frame(race, year):
+    """Race rows from session.results, or None if positions are unavailable."""
+    res = race.results
+    if res is None or res.empty or pd.to_numeric(res['Position'], errors='coerce').isna().all():
+        return None
+    df = pd.DataFrame({
+        'Year': year,
+        'RaceName': race.event['EventName'],
+        'Round': race.event['RoundNumber'],
+        'DriverNumber': res['DriverNumber'].astype(str).values,
+        'DriverCode': res['Abbreviation'].values,
+        'DriverName': res['FullName'].values,
+        'Team': res['TeamName'].values,
+        'GridPosition': res['GridPosition'].values,
+        'Position': res['Position'].values,
+        'ClassifiedPosition': res['ClassifiedPosition'].values if 'ClassifiedPosition' in res else None,
+        'Points': res['Points'].values,
+        'Status': res['Status'].values,
+    })
+    return df
 
 
 def get_race_results_from_laps(year, race_name):
@@ -35,7 +72,12 @@ def get_race_results_from_laps(year, race_name):
         # Load race session
         race = fastf1.get_session(year, race_name, 'R')
         race.load(telemetry=False, weather=False, messages=False)  # Faster loading
-        
+
+        from_results = _results_frame(race, year)
+        if from_results is not None:
+            out = encode_grid_positions(encode_dnf_positions(from_results))
+            return out[RACE_COLUMNS]
+
         # Get laps data
         laps = race.laps
         
@@ -104,20 +146,23 @@ def get_race_results_from_laps(year, race_name):
                            6: 8, 7: 6, 8: 4, 9: 2, 10: 1}
             race_data['Points'] = race_data['Position'].map(points_system).fillna(0)
         
-        # Add status (assume Finished for now)
-        race_data['Status'] = 'Finished'
-        
-        # Select final columns
-        race_data = race_data[[
-            'Year', 'RaceName', 'Round', 'DriverNumber', 'DriverCode', 
-            'DriverName', 'Team', 'GridPosition', 'Position', 'Points', 'Status'
-        ]]
-        
-        # Clean up
-        race_data['Position'] = race_data['Position'].astype(int)
-        race_data['GridPosition'] = pd.to_numeric(race_data['GridPosition'], errors='coerce')
-        
-        return race_data
+        # Status from results when available; otherwise infer from laps completed
+        # (a driver more than 10% of race distance down is treated as a DNF).
+        status_map = {}
+        try:
+            status_map = dict(zip(race.results['Abbreviation'], race.results['Status']))
+        except Exception:
+            pass
+        leader_laps = race_data['LapsCompleted'].max()
+        inferred = race_data['LapsCompleted'].map(
+            lambda n: 'Finished' if n == leader_laps
+            else f'+{int(leader_laps - n)} Lap' + ('s' if leader_laps - n > 1 else '')
+            if n >= 0.9 * leader_laps else 'Retired')
+        race_data['Status'] = race_data['DriverCode'].map(status_map).fillna(inferred)
+
+        race_data = encode_dnf_positions(race_data)
+        race_data = encode_grid_positions(race_data)
+        return race_data[RACE_COLUMNS]
         
     except Exception as e:
         print(f"  Error fetching {year} - {race_name}: {str(e)}")
@@ -243,7 +288,7 @@ def collect_full_season(year, delay=3):
             all_race_data.append(race_results)
             print(f"    ✓ Race: {len(race_results)} drivers")
         else:
-            print(f"    ⚠️  Race: No data")
+            print("    ⚠️  Race: No data")
         
         # Get qualifying results
         quali_results = get_qualifying_results(year, round_num)
@@ -251,7 +296,7 @@ def collect_full_season(year, delay=3):
             all_quali_data.append(quali_results)
             print(f"    ✓ Quali: {len(quali_results)} drivers")
         else:
-            print(f"    ⚠️  Quali: No data")
+            print("    ⚠️  Quali: No data")
         
         # Delay to avoid overwhelming the API
         time.sleep(delay)

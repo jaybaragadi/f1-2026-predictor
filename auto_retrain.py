@@ -1,664 +1,424 @@
 """
-Enhanced Auto-Retrain Script for F1 2026 Race Predictor
-========================================================
+Auto-retrain the F1 Race Predictor after a race weekend.
 
-Features:
-- Automatic detection of overfitting/underfitting
-- Learning curve analysis
-- Cross-validation monitoring
-- Feature importance tracking
-- Default grid from previous race results or qualifying
-- Hyperparameter optimization
-- Model performance regression detection
+Steps: collect the race result from FastF1 -> append to the raw results CSV
+(DNFs encoded explicitly) -> rebuild leak-free features -> temporal training ->
+diagnostics (learning curves + forward-chaining CV) -> save artifacts.
 
 Usage:
-    python auto_retrain_enhanced.py --round 1
-    python auto_retrain_enhanced.py --all
+    python auto_retrain.py --auto                 # latest completed race of Config.SEASON
+    python auto_retrain.py --round 5 [--season 2027]
+    python auto_retrain.py --all                  # every completed round not yet stored (cron)
+    python auto_retrain.py --retrain-only         # rebuild features + retrain from local data
+
+Exit code is non-zero on failure so schedulers/CI surface problems.
 """
 
-import os
-import sys
-import json
-import pickle
 import argparse
+import json
+import sys
 import warnings
 from datetime import datetime
 from pathlib import Path
 
-import numpy as np
-import pandas as pd
-from sklearn.model_selection import learning_curve, cross_val_score
-from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
-import matplotlib.pyplot as plt
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt  # noqa: E402
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+from sklearn.base import clone  # noqa: E402
+from sklearn.metrics import mean_absolute_error, r2_score  # noqa: E402
+from sklearn.model_selection import learning_curve  # noqa: E402
 
-# Suppress warnings
-warnings.filterwarnings('ignore')
+project_root = Path(__file__).resolve().parent
+sys.path.insert(0, str(project_root))
 
-# Add project root to path
-project_root = Path(__file__).parent
-sys.path.append(str(project_root))
+from config import Config  # noqa: E402
+import season_data  # noqa: E402
+from feature_engineering.build_features import build_features  # noqa: E402
+from model.ensemble import RaceTimeSeriesSplit  # noqa: E402
+from model.train_model import run_training  # noqa: E402
+from utils.data_utils import encode_dnf_positions, encode_grid_positions  # noqa: E402
 
-from config import *
-import fastf1
-from feature_engineering.build_features import build_features
-from model.train_model import (
-    load_data, prepare_features,
-    train_model as _train_model,
-    evaluate_model, save_model, get_models, Config as TrainConfig,
-)
-from sklearn.preprocessing import StandardScaler
+warnings.filterwarnings('ignore', category=UserWarning)
+
+RAW_COLUMNS = ['Year', 'RaceName', 'Round', 'DriverNumber', 'DriverCode', 'DriverName',
+               'Team', 'GridPosition', 'Position', 'Points', 'Status', 'IsDNF']
+
+
+class RaceDataUnavailable(RuntimeError):
+    pass
 
 
 # ---------------------------------------------------------------------------
-# Thin wrappers so retrain_after_race() keeps its existing call signatures
+# Data collection
 # ---------------------------------------------------------------------------
+def normalize_session_results(results, season, round_num, race_name, drivers_df=None, aliases=None):
+    """
+    Convert a FastF1 ``session.results`` frame into raw-results rows with
+    explicit DNF/grid encoding (see utils.data_utils).
+    """
+    aliases = aliases or {}
+    df = pd.DataFrame({
+        'DriverCode': results['Abbreviation'].values,
+        'Position': results['Position'].values,
+        'ClassifiedPosition': results['ClassifiedPosition'].values if 'ClassifiedPosition' in results else None,
+        'GridPosition': results['GridPosition'].values,
+        'Points': results['Points'].values,
+        'Status': results['Status'].values,
+        'FastF1Team': results['TeamName'].values if 'TeamName' in results else None,
+        'FastF1Name': results['FullName'].values if 'FullName' in results else None,
+        'FastF1Number': results['DriverNumber'].values if 'DriverNumber' in results else None,
+    })
+    df['Year'], df['Round'], df['RaceName'] = season, round_num, race_name
 
-def collect_latest_race_data(season: int, round_num: int) -> pd.DataFrame:
-    """Fetch race results for a given season/round via FastF1 and append to historical CSV."""
+    ref = drivers_df.set_index('DriverCode') if drivers_df is not None else pd.DataFrame()
+    df['Team'] = df['DriverCode'].map(ref['Team']) if 'Team' in ref else None
+    df['Team'] = df['Team'].fillna(df['FastF1Team'].map(lambda t: aliases.get(t, t)))
+    df['DriverName'] = (df['DriverCode'].map(ref['DriverName']) if 'DriverName' in ref else None)
+    df['DriverName'] = df['DriverName'].fillna(df['FastF1Name']).fillna(df['DriverCode'])
+    num = df['DriverCode'].map(ref['DriverNumber']) if 'DriverNumber' in ref else None
+    df['DriverNumber'] = pd.to_numeric(pd.Series(num, index=df.index).fillna(df['FastF1Number']),
+                                       errors='coerce').astype('Int64')
 
-    # Build lookup maps from config so team names match the training data
-    driver_team_map   = {d['code']: d['team'] for d in DRIVERS_2026}
-    driver_name_map   = {d['code']: d['name'] for d in DRIVERS_2026}
-    driver_number_map = {d['code']: d['number'] for d in DRIVERS_2026}
-    race_info = next((r for r in RACES_2026 if r['round'] == round_num), None)
-    race_name = race_info['name'] if race_info else f'2026 Round {round_num}'
+    df = encode_dnf_positions(df)
+    df = encode_grid_positions(df)
+    df['Points'] = pd.to_numeric(df['Points'], errors='coerce').fillna(0.0)
+    return df[RAW_COLUMNS].sort_values('Position').reset_index(drop=True)
 
-    cache_dir = project_root / 'data' / 'raw' / str(season) / 'cache'
+
+def append_raw_results(new_rows, raw_csv=None, replace=False):
+    """Append a race to the raw CSV. Returns True if the file changed."""
+    raw_csv = Path(raw_csv or Config.RAW_RESULTS_FILE)
+    season, round_num = int(new_rows['Year'].iloc[0]), int(new_rows['Round'].iloc[0])
+    if raw_csv.exists():
+        existing = pd.read_csv(raw_csv)
+        present = (existing['Year'] == season) & (existing['Round'] == round_num)
+        if present.any() and not replace:
+            print(f"  {season} R{round_num} already in {raw_csv.name} — not appending")
+            return False
+        existing = existing[~present]
+        combined = pd.concat([existing, new_rows], ignore_index=True)
+    else:
+        raw_csv.parent.mkdir(parents=True, exist_ok=True)
+        combined = new_rows
+    combined = combined.sort_values(['Year', 'Round', 'Position'], kind='stable')
+    combined.to_csv(raw_csv, index=False)
+    print(f"  Wrote {len(new_rows)} rows for {season} R{round_num} to {raw_csv.name}")
+    return True
+
+
+def collect_latest_race_data(season, round_num):
+    """Fetch race results for season/round via FastF1."""
+    import fastf1
+
+    cache_dir = Config.RAW_DATA_DIR / 'cache'
     cache_dir.mkdir(parents=True, exist_ok=True)
     fastf1.Cache.enable_cache(str(cache_dir))
 
-    session = fastf1.get_session(season, round_num, 'R')
-    session.load()
+    try:
+        session = fastf1.get_session(season, round_num, 'R')
+    except ValueError as e:  # round not on FastF1's schedule
+        raise RaceDataUnavailable(f"{season} round {round_num} not in FastF1 schedule: {e}")
+    session.load(laps=False, telemetry=False, weather=False, messages=False)
+    results = session.results
+    if results is None or results.empty or results['Abbreviation'].isna().all():
+        raise RaceDataUnavailable(f"No FastF1 results yet for {season} round {round_num}")
+    if pd.to_numeric(results['Position'], errors='coerce').isna().all():
+        raise RaceDataUnavailable(f"FastF1 results for {season} round {round_num} have no positions yet")
 
-    results = session.results[['Abbreviation', 'Position', 'GridPosition', 'Points', 'Status']].copy()
-    results.rename(columns={'Abbreviation': 'DriverCode'}, inplace=True)
-
-    results['Year']         = season
-    results['Round']        = round_num
-    results['RaceName']     = race_name
-    results['DriverName']   = results['DriverCode'].map(driver_name_map).fillna('Unknown')
-    results['Team']         = results['DriverCode'].map(driver_team_map).fillna('Unknown')
-    results['DriverNumber'] = results['DriverCode'].map(driver_number_map)
-
-    new_rows = results[['Year', 'RaceName', 'Round', 'DriverNumber', 'DriverCode',
-                         'DriverName', 'Team', 'GridPosition', 'Position', 'Points', 'Status']].copy()
-
-    # Append to historical CSV (skip if already present to allow re-runs safely)
-    raw_csv = project_root / 'data' / 'raw' / 'historical_race_results.csv'
-    if raw_csv.exists():
-        existing = pd.read_csv(raw_csv)
-        already_exists = ((existing['Year'] == season) & (existing['Round'] == round_num)).any()
-        if already_exists:
-            print(f"  Data for {season} Round {round_num} already in historical CSV — skipping append")
-        else:
-            combined = pd.concat([existing, new_rows], ignore_index=True)
-            combined.to_csv(raw_csv, index=False)
-            print(f"  Appended {len(new_rows)} rows to {raw_csv.name}")
-    else:
-        new_rows.to_csv(raw_csv, index=False)
-        print(f"  Created {raw_csv.name} with {len(new_rows)} rows")
-
-    return new_rows
+    # FastF1's event name is the circuit identity used throughout the historical data.
+    race_name = session.event['EventName']
+    return normalize_session_results(
+        results, season, round_num, race_name,
+        drivers_df=season_data.load_drivers(season), aliases=season_data.team_aliases(season),
+    )
 
 
-def build_features_for_season(season: int, include_historical: bool = True) -> pd.DataFrame:
-    """Rebuild the feature dataset from the raw historical CSV and save it."""
-    raw_csv = project_root / 'data' / 'raw' / 'historical_race_results.csv'
-    if not raw_csv.exists():
-        raise FileNotFoundError(f"Raw data not found: {raw_csv}")
-    raw_df = pd.read_csv(raw_csv)
-    features_df = build_features(raw_df)
-    if features_df is not None:
-        out_path = project_root / 'data' / 'processed' / 'f1_race_features.csv'
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        features_df.to_csv(out_path, index=False)
-        print(f"  Saved {len(features_df)} feature rows to {out_path.name}")
+def build_features_for_season(season=None):
+    """Rebuild and save the feature dataset from the raw results CSV."""
+    if not Config.RAW_RESULTS_FILE.exists():
+        raise FileNotFoundError(f"Raw data not found: {Config.RAW_RESULTS_FILE}")
+    features_df = build_features(pd.read_csv(Config.RAW_RESULTS_FILE))
+    if features_df is None:
+        raise RuntimeError("Feature engineering failed")
+    Config.FEATURES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    features_df.to_csv(Config.FEATURES_FILE, index=False)
+    print(f"  Saved {len(features_df)} feature rows to {Config.FEATURES_FILE.name}")
     return features_df
 
 
-def train_f1_model(features_df: pd.DataFrame, return_model: bool = False):
-    """Train the ensemble on features_df and optionally return artefacts."""
-    X, y, feature_cols = prepare_features(features_df)
-
-    # Time-based split (chronological — avoids temporal leakage)
-    if 'Date' in features_df.columns:
-        sorted_idx = features_df['Date'].argsort().values
-    else:
-        sorted_idx = np.arange(len(features_df))
-    split_point = int(len(sorted_idx) * (1 - TrainConfig.TEST_SIZE))
-    train_idx, test_idx = sorted_idx[:split_point], sorted_idx[split_point:]
-
-    X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
-    y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
-
-    scaler = StandardScaler()
-    X_train_s = pd.DataFrame(scaler.fit_transform(X_train), columns=feature_cols, index=X_train.index)
-    X_test_s  = pd.DataFrame(scaler.transform(X_test),      columns=feature_cols, index=X_test.index)
-
-    model, feat_imp = _train_model(X_train_s, y_train, X_test_s, y_test, feature_cols)
-    metrics = evaluate_model(model, X_train_s, y_train, X_test_s, y_test, feat_imp)
-    save_model(model, scaler, feature_cols, metrics, feat_imp)
-
-    if not return_model:
-        return metrics
-
-    return {
-        'model': model,
-        'X_train': X_train_s.values,
-        'y_train': y_train.values,
-        'X_test':  X_test_s.values,
-        'y_test':  y_test.values,
-        'train_mae': metrics['train']['mae'],
-        'test_mae':  metrics['test']['mae'],
-        'train_r2':  metrics['train']['r2'],
-        'test_r2':   metrics['test']['r2'],
-        'train_accuracy_pm2': 0.0,   # filled by evaluate_model print output
-        'test_accuracy_pm2':  metrics['accuracy_2pos'],
-        'num_features': len(feature_cols),
+def train_f1_model(features_df, return_model=False):
+    """Train on features_df (temporal split) and save artifacts."""
+    result = run_training(features_df)
+    m = result['metrics']
+    summary = {
+        'train_mae': m['train']['mae'], 'test_mae': m['test']['mae'],
+        'train_r2': m['train']['r2'], 'test_r2': m['test']['r2'],
+        'train_accuracy_pm2': m['train_accuracy_2pos'],
+        'test_accuracy_pm2': m['accuracy_2pos'],
+        'num_features': len(result['feature_cols']),
     }
+    if not return_model:
+        return summary
+    return {**result, **summary}
 
 
+# ---------------------------------------------------------------------------
+# Diagnostics
+# ---------------------------------------------------------------------------
 class ModelDiagnostics:
-    """Advanced model diagnostics to detect overfitting/underfitting"""
-    
+    """Learning curves, forward-chaining CV and regression tracking."""
+
     def __init__(self, output_dir='diagnostics'):
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(exist_ok=True)
         self.history = []
-        
+
     def load_history(self):
-        """Load training history from file"""
         history_file = self.output_dir / 'training_history.json'
         if history_file.exists():
-            with open(history_file, 'r') as f:
-                self.history = json.load(f)
+            self.history = json.loads(history_file.read_text())
         return self.history
-    
+
     def save_history(self):
-        """Save training history to file"""
-        history_file = self.output_dir / 'training_history.json'
-        with open(history_file, 'w') as f:
-            json.dump(self.history, f, indent=2)
-    
-    def analyze_learning_curves(self, model, X_train, y_train, cv=5):
-        """
-        Generate learning curves to detect overfitting/underfitting
-        
-        Returns:
-            dict: Analysis results with overfitting score and recommendations
-        """
-        print("\n📊 Analyzing learning curves...")
-        
-        # Calculate learning curves
-        train_sizes = np.linspace(0.1, 1.0, 10)
-        train_sizes_abs, train_scores, val_scores = learning_curve(
-            model, X_train, y_train,
-            cv=cv,
-            train_sizes=train_sizes,
-            scoring='neg_mean_absolute_error',
-            n_jobs=-1,
-            random_state=42
+        (self.output_dir / 'training_history.json').write_text(json.dumps(self.history, indent=2))
+
+    def analyze_learning_curves(self, model, X_train, y_train, groups=None, cv=5):
+        print("\n📊 Analyzing learning curves (forward-chaining CV)...")
+        splits = list(RaceTimeSeriesSplit(cv).split(X_train, y_train, groups))
+        sizes, train_scores, val_scores = learning_curve(
+            model, X_train, y_train, cv=splits, train_sizes=np.linspace(0.2, 1.0, 5),
+            scoring='neg_mean_absolute_error', n_jobs=-1,
         )
-        
-        # Convert to positive MAE
-        train_scores = -train_scores
-        val_scores = -val_scores
-        
-        # Calculate means and stds
-        train_mean = np.mean(train_scores, axis=1)
-        train_std = np.std(train_scores, axis=1)
-        val_mean = np.mean(val_scores, axis=1)
-        val_std = np.std(val_scores, axis=1)
-        
-        # Calculate overfitting score
+        train_mean, val_mean = -train_scores.mean(axis=1), -val_scores.mean(axis=1)
+        train_std, val_std = train_scores.std(axis=1), val_scores.std(axis=1)
         final_gap = val_mean[-1] - train_mean[-1]
-        convergence_trend = np.mean(np.diff(val_mean[-3:]))  # Last 3 points
-        
-        # Determine model state
-        if final_gap > 1.5:  # MAE difference > 1.5 positions
-            if convergence_trend > 0:
-                status = "SEVERE_OVERFIT"
-                recommendation = "Reduce model complexity, add regularization, or get more data"
-            else:
-                status = "MILD_OVERFIT"
-                recommendation = "Consider slight regularization increase"
+        trend = float(np.mean(np.diff(val_mean[-3:]))) if len(val_mean) >= 3 else 0.0
+
+        if final_gap > 1.5:
+            status = "SEVERE_OVERFIT" if trend > 0 else "MILD_OVERFIT"
+            rec = ("Reduce model complexity, add regularization, or get more data" if trend > 0
+                   else "Consider slight regularization increase")
         elif final_gap > 0.8:
-            status = "ACCEPTABLE_FIT"
-            recommendation = "Model is performing well, continue monitoring"
+            status, rec = "ACCEPTABLE_FIT", "Model is performing well, continue monitoring"
+        elif train_mean[-1] > 1.5:
+            status, rec = "UNDERFITTING", "Increase model complexity or add more features"
         else:
-            if train_mean[-1] > 1.5:  # High training error
-                status = "UNDERFITTING"
-                recommendation = "Increase model complexity or add more features"
-            else:
-                status = "EXCELLENT_FIT"
-                recommendation = "Model is well-balanced"
-        
-        # Plot learning curves
+            status, rec = "EXCELLENT_FIT", "Model is well-balanced"
+
         plt.figure(figsize=(10, 6))
-        plt.plot(train_sizes_abs, train_mean, 'o-', label='Training score', linewidth=2)
-        plt.plot(train_sizes_abs, val_mean, 'o-', label='Validation score', linewidth=2)
-        plt.fill_between(train_sizes_abs, train_mean - train_std, train_mean + train_std, alpha=0.1)
-        plt.fill_between(train_sizes_abs, val_mean - val_std, val_mean + val_std, alpha=0.1)
-        
-        plt.xlabel('Training Examples', fontsize=12)
-        plt.ylabel('Mean Absolute Error (positions)', fontsize=12)
-        plt.title(f'Learning Curves - Status: {status}', fontsize=14, fontweight='bold')
-        plt.legend(loc='best', fontsize=10)
+        plt.plot(sizes, train_mean, 'o-', label='Training MAE')
+        plt.plot(sizes, val_mean, 'o-', label='Validation MAE')
+        plt.fill_between(sizes, train_mean - train_std, train_mean + train_std, alpha=0.1)
+        plt.fill_between(sizes, val_mean - val_std, val_mean + val_std, alpha=0.1)
+        plt.xlabel('Training examples')
+        plt.ylabel('MAE (positions)')
+        plt.title(f'Learning Curves - {status}')
+        plt.legend()
         plt.grid(True, alpha=0.3)
-        
-        # Save plot
-        timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-        plot_path = self.output_dir / f'learning_curves_{timestamp}.png'
-        plt.savefig(plot_path, dpi=300, bbox_inches='tight')
+        plot_path = self.output_dir / f'learning_curves_{datetime.now():%Y%m%d_%H%M%S}.png'
+        plt.savefig(plot_path, dpi=150, bbox_inches='tight')
         plt.close()
-        
-        analysis = {
-            'status': status,
-            'final_gap': float(final_gap),
-            'train_error': float(train_mean[-1]),
-            'val_error': float(val_mean[-1]),
-            'convergence_trend': float(convergence_trend),
-            'recommendation': recommendation,
-            'plot_path': str(plot_path)
-        }
-        
-        print(f"   Status: {status}")
-        print(f"   Final Gap (Val - Train): {final_gap:.3f} positions")
-        print(f"   Training Error: {train_mean[-1]:.3f} positions")
-        print(f"   Validation Error: {val_mean[-1]:.3f} positions")
-        print(f"   💡 Recommendation: {recommendation}")
-        
-        return analysis
-    
-    def cross_validate_performance(self, model, X, y, cv=5):
-        """Perform cross-validation to assess model stability"""
-        print("\n🔄 Running cross-validation...")
-        
-        # Calculate CV scores
-        cv_scores_mae = cross_val_score(
-            model, X, y, cv=cv,
-            scoring='neg_mean_absolute_error',
-            n_jobs=-1
-        )
-        cv_scores_r2 = cross_val_score(
-            model, X, y, cv=cv,
-            scoring='r2',
-            n_jobs=-1
-        )
-        
-        cv_mae = -cv_scores_mae
-        cv_r2 = cv_scores_r2
-        
-        # Calculate stability metrics
-        mae_std = np.std(cv_mae)
-        r2_std = np.std(cv_r2)
-        
-        # Assess stability
-        if mae_std < 0.1:
-            stability = "EXCELLENT"
-        elif mae_std < 0.2:
-            stability = "GOOD"
-        elif mae_std < 0.3:
-            stability = "FAIR"
-        else:
-            stability = "POOR"
-        
-        print(f"   CV MAE: {np.mean(cv_mae):.3f} ± {mae_std:.3f}")
-        print(f"   CV R²: {np.mean(cv_r2):.3f} ± {r2_std:.3f}")
-        print(f"   Stability: {stability}")
-        
-        return {
-            'cv_mae_mean': float(np.mean(cv_mae)),
-            'cv_mae_std': float(mae_std),
-            'cv_r2_mean': float(np.mean(cv_r2)),
-            'cv_r2_std': float(r2_std),
-            'stability': stability
-        }
-    
-    def detect_performance_regression(self, current_metrics):
-        """Detect if model performance has regressed compared to previous versions"""
-        if len(self.history) == 0:
+
+        print(f"   Status: {status} | gap {final_gap:.3f} | {rec}")
+        return {'status': status, 'final_gap': float(final_gap), 'train_error': float(train_mean[-1]),
+                'val_error': float(val_mean[-1]), 'convergence_trend': trend,
+                'recommendation': rec, 'plot_path': str(plot_path)}
+
+    def cross_validate_performance(self, model, X, y, groups=None, cv=5):
+        print("\n🔄 Forward-chaining cross-validation...")
+        mae, r2 = [], []
+        for tr, te in RaceTimeSeriesSplit(cv).split(X, y, groups):
+            fold = clone(model)
+            fit_kwargs = {'model__groups': groups[tr]} if groups is not None else {}
+            fold.fit(X.iloc[tr], y.iloc[tr], **fit_kwargs)
+            pred = fold.predict(X.iloc[te])
+            mae.append(mean_absolute_error(y.iloc[te], pred))
+            r2.append(r2_score(y.iloc[te], pred))
+        mae_std = float(np.std(mae))
+        stability = ("EXCELLENT" if mae_std < 0.1 else "GOOD" if mae_std < 0.2
+                     else "FAIR" if mae_std < 0.3 else "POOR")
+        print(f"   CV MAE {np.mean(mae):.3f} ± {mae_std:.3f} | R² {np.mean(r2):.3f} ± {np.std(r2):.3f} | {stability}")
+        return {'cv_mae_mean': float(np.mean(mae)), 'cv_mae_std': mae_std,
+                'cv_r2_mean': float(np.mean(r2)), 'cv_r2_std': float(np.std(r2)), 'stability': stability}
+
+    def detect_performance_regression(self, current):
+        if not self.history:
             return {'regression': False, 'message': 'First training run'}
-        
         prev = self.history[-1]['metrics']
-        
-        # Compare test accuracy
-        accuracy_drop = prev['test_accuracy_pm2'] - current_metrics['test_accuracy_pm2']
-        mae_increase = current_metrics['test_mae'] - prev['test_mae']
-        
-        if accuracy_drop > 5.0:  # > 5% drop
-            return {
-                'regression': True,
-                'severity': 'CRITICAL',
-                'message': f"Accuracy dropped by {accuracy_drop:.1f}% (was {prev['test_accuracy_pm2']:.1f}%, now {current_metrics['test_accuracy_pm2']:.1f}%)"
-            }
-        elif accuracy_drop > 2.0:  # > 2% drop
-            return {
-                'regression': True,
-                'severity': 'WARNING',
-                'message': f"Accuracy dropped by {accuracy_drop:.1f}% (was {prev['test_accuracy_pm2']:.1f}%, now {current_metrics['test_accuracy_pm2']:.1f}%)"
-            }
-        elif mae_increase > 0.2:
-            return {
-                'regression': True,
-                'severity': 'WARNING',
-                'message': f"MAE increased by {mae_increase:.3f} (was {prev['test_mae']:.3f}, now {current_metrics['test_mae']:.3f})"
-            }
-        else:
-            improvement = current_metrics['test_accuracy_pm2'] - prev['test_accuracy_pm2']
-            return {
-                'regression': False,
-                'message': f"Performance improved by {improvement:.1f}%" if improvement > 0 else 'Performance stable'
-            }
-    
+        drop = prev['test_accuracy_pm2'] - current['test_accuracy_pm2']
+        mae_increase = current['test_mae'] - prev['test_mae']
+        if drop > 2.0:
+            return {'regression': True, 'severity': 'CRITICAL' if drop > 5.0 else 'WARNING',
+                    'message': f"Accuracy dropped by {drop:.1f}% (was {prev['test_accuracy_pm2']:.1f}%, "
+                               f"now {current['test_accuracy_pm2']:.1f}%)"}
+        if mae_increase > 0.2:
+            return {'regression': True, 'severity': 'WARNING',
+                    'message': f"MAE increased by {mae_increase:.3f}"}
+        return {'regression': False,
+                'message': f"Performance improved by {-drop:.1f}%" if drop < 0 else 'Performance stable'}
+
     def record_training_run(self, metrics, learning_analysis, cv_analysis):
-        """Record training run in history"""
-        run = {
-            'timestamp': datetime.now().isoformat(),
-            'metrics': metrics,
-            'learning_analysis': learning_analysis,
-            'cv_analysis': cv_analysis
-        }
-        self.history.append(run)
+        self.history.append({'timestamp': datetime.now().isoformat(), 'metrics': metrics,
+                             'learning_analysis': learning_analysis, 'cv_analysis': cv_analysis})
         self.save_history()
 
 
 class RaceResultsManager:
-    """Manages race results and default grid positions"""
-    
-    def __init__(self, data_dir='data/2026_season'):
-        self.data_dir = Path(data_dir)
+    """Stores per-round results for default grids."""
+
+    def __init__(self, season=None, data_dir=None):
+        self.season = int(season or Config.SEASON)
+        self.data_dir = Path(data_dir or Config.DATA_DIR / f'{self.season}_season')
         self.data_dir.mkdir(exist_ok=True, parents=True)
-        
+
     def save_race_result(self, round_num, results_df, session_type='R'):
-        """
-        Save race results for future use as default grid
-        
-        Args:
-            round_num (int): Race round number (1-24)
-            results_df (pd.DataFrame): Race results with columns [DriverCode, Position]
-            session_type (str): 'R' for race, 'Q' for qualifying
-        """
-        filename = f'round_{round_num:02d}_{session_type}_results.json'
-        filepath = self.data_dir / filename
-        
-        # Extract driver positions
-        grid_positions = {}
-        for _, row in results_df.iterrows():
-            driver_code = row.get('DriverCode', row.get('Driver'))
-            position = row.get('Position', row.get('Pos'))
-            if driver_code and position:
-                grid_positions[driver_code] = int(position)
-        
-        # Save to JSON
-        data = {
-            'round': round_num,
-            'session_type': session_type,
-            'timestamp': datetime.now().isoformat(),
-            'grid_positions': grid_positions
-        }
-        
-        with open(filepath, 'w') as f:
-            json.dump(data, f, indent=2)
-        
-        print(f"✓ Saved {session_type} results for Round {round_num} to {filepath}")
-    
-    def get_previous_race_result(self, current_round):
-        """Get previous race result for default grid"""
-        prev_round = current_round - 1
-        if prev_round < 1:
-            return None
-        
-        # Try race result first
-        race_file = self.data_dir / f'round_{prev_round:02d}_R_results.json'
-        if race_file.exists():
-            with open(race_file, 'r') as f:
-                return json.load(f)['grid_positions']
-        
-        return None
-    
-    def get_qualifying_result(self, current_round):
-        """Get qualifying result for current race"""
-        qual_file = self.data_dir / f'round_{current_round:02d}_Q_results.json'
-        if qual_file.exists():
-            with open(qual_file, 'r') as f:
-                return json.load(f)['grid_positions']
-        
-        return None
-    
+        grid = {row['DriverCode']: int(row['Position']) for _, row in results_df.iterrows()
+                if pd.notna(row.get('DriverCode')) and pd.notna(row.get('Position'))}
+        path = self.data_dir / f'round_{round_num:02d}_{session_type}_results.json'
+        path.write_text(json.dumps({'season': self.season, 'round': round_num, 'session_type': session_type,
+                                    'timestamp': datetime.now().isoformat(), 'grid_positions': grid}, indent=2))
+        print(f"✓ Saved {session_type} results for Round {round_num} to {path}")
+
+    def _load(self, round_num, session_type):
+        path = self.data_dir / f'round_{round_num:02d}_{session_type}_results.json'
+        return json.loads(path.read_text())['grid_positions'] if path.exists() else None
+
     def get_default_grid(self, round_num, prefer_qualifying=True):
-        """
-        Get default grid for a race
-        
-        Priority:
-        1. Qualifying results (if prefer_qualifying=True and available)
-        2. Previous race results
-        3. Championship order
-        
-        Args:
-            round_num (int): Current race round
-            prefer_qualifying (bool): Prefer qualifying over previous race
-        
-        Returns:
-            dict: {driver_code: grid_position}
-        """
-        # Try qualifying first
-        if prefer_qualifying:
-            qual_grid = self.get_qualifying_result(round_num)
-            if qual_grid:
-                print(f"✓ Using qualifying results for Round {round_num}")
-                return qual_grid
-        
-        # Try previous race result
-        prev_race_grid = self.get_previous_race_result(round_num)
-        if prev_race_grid:
-            print(f"✓ Using previous race results (Round {round_num-1}) as default grid")
-            return prev_race_grid
-        
-        # Fall back to championship order (from reference data)
-        print(f"⚠ No previous results found, using championship order")
-        return self.get_championship_order()
-    
-    def get_championship_order(self):
-        """Get current championship order from reference data"""
-        drivers_file = project_root / 'data' / 'reference' / 'drivers_2026.json'
-        if drivers_file.exists():
-            with open(drivers_file, 'r') as f:
-                drivers = json.load(f)
-            
-            # Sort by points (assuming points field exists)
-            drivers_sorted = sorted(
-                drivers,
-                key=lambda x: x.get('points', 0),
-                reverse=True
-            )
-            
-            grid = {}
-            for pos, driver in enumerate(drivers_sorted, 1):
-                grid[driver['code']] = pos
-            
+        if prefer_qualifying and (grid := self._load(round_num, 'Q')):
             return grid
-        
-        return {}
+        if round_num > 1 and (grid := self._load(round_num - 1, 'R')):
+            return grid
+        return self.get_championship_order()
+
+    def get_championship_order(self):
+        """Current standings from collected results; reference pedigree order otherwise."""
+        drivers = season_data.load_drivers(self.season)
+        points = pd.Series(0.0, index=drivers['DriverCode'])
+        if Config.RAW_RESULTS_FILE.exists():
+            raw = pd.read_csv(Config.RAW_RESULTS_FILE)
+            season_pts = raw[raw['Year'] == self.season].groupby('DriverCode')['Points'].sum()
+            points = points.add(season_pts, fill_value=0).reindex(drivers['DriverCode']).fillna(0)
+        order = drivers.assign(Pts=points.values).sort_values(
+            ['Pts', 'PreviousChampionships', 'DriverNumber'], ascending=[False, False, True])
+        return {code: i for i, code in enumerate(order['DriverCode'], 1)}
 
 
-def retrain_after_race(round_num, diagnostics=None, results_manager=None):
-    """
-    Retrain model after a specific race
-    
-    Args:
-        round_num (int): Race round number to collect and retrain on
-        diagnostics (ModelDiagnostics): Diagnostics object for analysis
-        results_manager (RaceResultsManager): Results manager for default grid
-    
-    Returns:
-        dict: Training results and diagnostics
-    """
-    print(f"\n{'='*70}")
-    print(f"  RETRAINING MODEL AFTER 2026 ROUND {round_num}")
-    print(f"{'='*70}\n")
-    
-    # Initialize if not provided
-    if diagnostics is None:
-        diagnostics = ModelDiagnostics()
-    if results_manager is None:
-        results_manager = RaceResultsManager()
-    
-    # Step 1: Collect latest race data
-    print("Step 1: Collecting race data...")
-    try:
-        race_data = collect_latest_race_data(2026, round_num)
-        
-        # Save race results for future default grid
-        if race_data is not None and not race_data.empty:
-            results_manager.save_race_result(round_num, race_data, 'R')
-        
-    except Exception as e:
-        print(f"❌ Error collecting race data: {e}")
+# ---------------------------------------------------------------------------
+# Orchestration
+# ---------------------------------------------------------------------------
+def retrain_from_local(diagnostics=None, run_diagnostics=True):
+    features_df = build_features_for_season()
+    result = train_f1_model(features_df, return_model=True)
+    metrics = {k: result[k] for k in ('train_mae', 'test_mae', 'train_r2', 'test_r2',
+                                       'train_accuracy_pm2', 'test_accuracy_pm2')}
+    metrics.update({'features': result['num_features'],
+                    'samples': len(result['X_train']) + len(result['X_test'])})
+    if not run_diagnostics:
+        return {'metrics': metrics}
+
+    diagnostics = diagnostics or ModelDiagnostics()
+    learning = diagnostics.analyze_learning_curves(result['model'], result['X_train'], result['y_train'],
+                                                   result['groups_train'])
+    cv = diagnostics.cross_validate_performance(result['model'], result['X_train'], result['y_train'],
+                                                result['groups_train'])
+    diagnostics.load_history()
+    regression = diagnostics.detect_performance_regression(metrics)
+    diagnostics.record_training_run(metrics, learning, cv)
+    print(f"\n✓ ±2 accuracy: train {metrics['train_accuracy_pm2']:.1f}% | test {metrics['test_accuracy_pm2']:.1f}%")
+    print(f"✓ Test MAE {metrics['test_mae']:.3f} | Test R² {metrics['test_r2']:.3f} | {regression['message']}")
+    return {'metrics': metrics, 'learning_analysis': learning, 'cv_analysis': cv,
+            'regression_check': regression}
+
+
+def retrain_after_race(round_num, season=None, diagnostics=None, results_manager=None,
+                       force=False, run_diagnostics=True):
+    season = int(season or Config.SEASON)
+    print(f"\n{'=' * 70}\n  RETRAINING AFTER {season} ROUND {round_num}\n{'=' * 70}")
+    results_manager = results_manager or RaceResultsManager(season)
+
+    race_data = collect_latest_race_data(season, round_num)
+    changed = append_raw_results(race_data, replace=force)
+    results_manager.save_race_result(round_num, race_data, 'R')
+    if not changed and not force:
+        print("  No new race data — skipping retrain (use --force to retrain anyway)")
         return None
-    
-    # Step 2: Rebuild features
-    print("\nStep 2: Rebuilding features with new data...")
+    return retrain_from_local(diagnostics, run_diagnostics)
+
+
+def stored_rounds(season):
+    if not Config.RAW_RESULTS_FILE.exists():
+        return set()
+    raw = pd.read_csv(Config.RAW_RESULTS_FILE, usecols=['Year', 'Round'])
+    return set(raw.loc[raw['Year'] == season, 'Round'].astype(int))
+
+
+def completed_rounds(season, today=None):
+    today = today or datetime.now().date()
+    return [r for r in season_data.races_as_records(season)
+            if datetime.strptime(r['date'], '%Y-%m-%d').date() < today]
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Auto-retrain the F1 predictor')
+    parser.add_argument('--season', type=int, default=Config.SEASON)
+    parser.add_argument('--round', type=int, help='Round to collect and retrain after')
+    parser.add_argument('--all', action='store_true', help='Collect every completed round, then retrain')
+    parser.add_argument('--auto', action='store_true', help='Latest completed round (for cron)')
+    parser.add_argument('--retrain-only', action='store_true', help='Rebuild features + retrain from local data')
+    parser.add_argument('--force', action='store_true', help='Re-collect/retrain even if data exists')
+    parser.add_argument('--no-diagnostics', action='store_true', help='Skip learning curves / CV report')
+    args = parser.parse_args(argv)
+    diag = not args.no_diagnostics
+
     try:
-        features_df = build_features_for_season(2026, include_historical=True)
-        print(f"✓ Built {len(features_df)} feature rows")
-    except Exception as e:
-        print(f"❌ Error building features: {e}")
-        return None
-    
-    # Step 3: Train model with diagnostics
-    print("\nStep 3: Training enhanced model...")
-    try:
-        model_results = train_f1_model(features_df, return_model=True)
-        
-        if model_results is None:
-            print("❌ Training failed")
-            return None
-        
-        model = model_results['model']
-        X_train = model_results['X_train']
-        y_train = model_results['y_train']
-        X_test = model_results['X_test']
-        y_test = model_results['y_test']
-        
-        # Extract metrics
-        metrics = {
-            'train_mae': model_results['train_mae'],
-            'test_mae': model_results['test_mae'],
-            'train_r2': model_results['train_r2'],
-            'test_r2': model_results['test_r2'],
-            'train_accuracy_pm2': model_results['train_accuracy_pm2'],
-            'test_accuracy_pm2': model_results['test_accuracy_pm2'],
-            'features': model_results['num_features'],
-            'samples': len(X_train) + len(X_test)
-        }
-        
-    except Exception as e:
-        print(f"❌ Error training model: {e}")
+        if args.retrain_only:
+            retrain_from_local(run_diagnostics=diag)
+        elif args.auto:
+            done = completed_rounds(args.season)
+            if not done:
+                print(f"No {args.season} races completed yet — nothing to do.")
+                return 0
+            latest = done[-1]
+            print(f"Latest completed race: Round {latest['round']} — {latest['name']} ({latest['date']})")
+            try:
+                retrain_after_race(latest['round'], args.season, force=args.force, run_diagnostics=diag)
+            except RaceDataUnavailable as e:
+                print(f"⏳ {e} — try again later.")
+                return 0
+        elif args.all:
+            done = completed_rounds(args.season)
+            stored = stored_rounds(args.season)
+            changed = False
+            for race in done:
+                if race['round'] in stored and not args.force:
+                    continue
+                try:
+                    changed |= append_raw_results(collect_latest_race_data(args.season, race['round']),
+                                                  replace=args.force)
+                except RaceDataUnavailable as e:
+                    print(f"⏳ {e}")
+            if changed or args.force:
+                retrain_from_local(run_diagnostics=diag)
+            else:
+                print(f"No new {args.season} race data — model unchanged.")
+        elif args.round:
+            n_rounds = len(season_data.load_calendar(args.season))
+            if not 1 <= args.round <= n_rounds:
+                print(f"Error: round must be between 1 and {n_rounds}")
+                return 2
+            retrain_after_race(args.round, args.season, force=args.force, run_diagnostics=diag)
+        else:
+            parser.print_help()
+            return 2
+    except Exception as e:  # surface failures to cron/CI
+        print(f"❌ Auto-retrain failed: {e}")
         import traceback
         traceback.print_exc()
-        return None
-    
-    # Step 4: Run diagnostics
-    print("\nStep 4: Running advanced diagnostics...")
-    
-    # Learning curve analysis
-    learning_analysis = diagnostics.analyze_learning_curves(model, X_train, y_train)
-    
-    # Cross-validation analysis
-    cv_analysis = diagnostics.cross_validate_performance(
-        model, 
-        np.vstack([X_train, X_test]),
-        np.concatenate([y_train, y_test])
-    )
-    
-    # Performance regression detection
-    diagnostics.load_history()
-    regression_check = diagnostics.detect_performance_regression(metrics)
-    
-    # Record this training run
-    diagnostics.record_training_run(metrics, learning_analysis, cv_analysis)
-    
-    # Step 5: Print summary report
-    print("\n" + "="*70)
-    print("  TRAINING SUMMARY")
-    print("="*70)
-    print(f"✓ Model trained successfully")
-    print(f"✓ Accuracy: {metrics['test_accuracy_pm2']:.1f}% (±2 positions)")
-    print(f"✓ Test MAE: {metrics['test_mae']:.3f} positions")
-    print(f"✓ Test R²: {metrics['test_r2']:.3f}")
-    print(f"✓ Samples: {metrics['samples']:,} total")
-    print(f"✓ Features: {metrics['features']}")
-    
-    print(f"\n📊 Model Health:")
-    print(f"   Learning Status: {learning_analysis['status']}")
-    print(f"   CV Stability: {cv_analysis['stability']}")
-    print(f"   Performance: {regression_check['message']}")
-    
-    if regression_check['regression']:
-        print(f"\n⚠️  {regression_check['severity']}: {regression_check['message']}")
-    
-    print(f"\n💡 Recommendation: {learning_analysis['recommendation']}")
-    print("="*70 + "\n")
-    
-    return {
-        'metrics': metrics,
-        'learning_analysis': learning_analysis,
-        'cv_analysis': cv_analysis,
-        'regression_check': regression_check
-    }
-
-
-def main():
-    parser = argparse.ArgumentParser(description='Enhanced auto-retrain for F1 predictor')
-    parser.add_argument('--round', type=int, help='Specific round number to retrain after (1-24)')
-    parser.add_argument('--all', action='store_true', help='Retrain after all completed 2026 races in order')
-    parser.add_argument('--auto', action='store_true', help='Auto-detect the latest completed race and retrain (for CI/cron)')
-    parser.add_argument('--diagnostics-only', action='store_true', help='Run diagnostics on current model without retraining')
-
-    args = parser.parse_args()
-
-    # Initialize managers
-    diagnostics = ModelDiagnostics()
-    results_manager = RaceResultsManager()
-
-    if args.diagnostics_only:
-        print("Running diagnostics on current model...")
-        print("Not yet implemented - use with --round to retrain")
-        return
-
-    if args.auto:
-        # Find the latest race whose scheduled date has already passed
-        today = datetime.now().date()
-        completed = [r for r in RACES_2026 if datetime.strptime(r['date'], '%Y-%m-%d').date() < today]
-        if not completed:
-            print("No 2026 races have been completed yet based on today's date.")
-            return
-        latest = completed[-1]
-        print(f"Auto-detected latest completed race: Round {latest['round']} — {latest['name']} ({latest['date']})")
-        retrain_after_race(latest['round'], diagnostics, results_manager)
-
-    elif args.all:
-        # Retrain after every completed race in chronological order
-        today = datetime.now().date()
-        completed = [r for r in RACES_2026 if datetime.strptime(r['date'], '%Y-%m-%d').date() < today]
-        if not completed:
-            print("No 2026 races have been completed yet.")
-            return
-        print(f"Retraining after {len(completed)} completed races...")
-        for race in completed:
-            retrain_after_race(race['round'], diagnostics, results_manager)
-
-    elif args.round:
-        if 1 <= args.round <= 24:
-            retrain_after_race(args.round, diagnostics, results_manager)
-        else:
-            print("Error: Round must be between 1 and 24")
-
-    else:
-        print("Error: Specify --round N, --auto, or --all")
-        parser.print_help()
+        return 1
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

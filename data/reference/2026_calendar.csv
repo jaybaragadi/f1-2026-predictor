@@ -1,0 +1,25 @@
+Round,RaceName,Location,Date,Format,CircuitKey
+1,Australian Grand Prix,Melbourne,2026-03-08,Conventional,Australian Grand Prix
+2,Chinese Grand Prix,Shanghai,2026-03-15,Sprint,Chinese Grand Prix
+3,Japanese Grand Prix,Suzuka,2026-03-29,Conventional,Japanese Grand Prix
+4,Bahrain Grand Prix,Sakhir,2026-04-12,Conventional,Bahrain Grand Prix
+5,Saudi Arabian Grand Prix,Jeddah,2026-04-19,Conventional,Saudi Arabian Grand Prix
+6,Miami Grand Prix,Miami,2026-05-03,Sprint,Miami Grand Prix
+7,Canadian Grand Prix,Montreal,2026-05-24,Sprint,Canadian Grand Prix
+8,Monaco Grand Prix,Monte Carlo,2026-06-07,Conventional,Monaco Grand Prix
+9,Spanish Grand Prix,Barcelona,2026-06-14,Conventional,Spanish Grand Prix
+10,Austrian Grand Prix,Spielberg,2026-06-28,Conventional,Austrian Grand Prix
+11,British Grand Prix,Silverstone,2026-07-05,Sprint,British Grand Prix
+12,Belgian Grand Prix,Spa-Francorchamps,2026-07-19,Conventional,Belgian Grand Prix
+13,Hungarian Grand Prix,Budapest,2026-07-26,Conventional,Hungarian Grand Prix
+14,Dutch Grand Prix,Zandvoort,2026-08-23,Sprint,Dutch Grand Prix
+15,Italian Grand Prix,Monza,2026-09-06,Conventional,Italian Grand Prix
+16,Madrid Grand Prix,Madrid,2026-09-13,Conventional,
+17,Azerbaijan Grand Prix,Baku,2026-09-26,Conventional,Azerbaijan Grand Prix
+18,Singapore Grand Prix,Marina Bay,2026-10-11,Sprint,Singapore Grand Prix
+19,United States Grand Prix,Austin,2026-10-25,Conventional,United States Grand Prix
+20,Mexico City Grand Prix,Mexico City,2026-11-01,Conventional,Mexico City Grand Prix
+21,São Paulo Grand Prix,Interlagos,2026-11-08,Conventional,São Paulo Grand Prix
+22,Las Vegas Grand Prix,Las Vegas,2026-11-21,Conventional,Las Vegas Grand Prix
+23,Qatar Grand Prix,Lusail,2026-11-29,Conventional,Qatar Grand Prix
+24,Abu Dhabi Grand Prix,Yas Marina,2026-12-06,Conventional,Abu Dhabi Grand Prix

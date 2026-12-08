@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import joblib
 from pathlib import Path
-from sklearn.model_selection import train_test_split, cross_val_score
+from sklearn.model_selection import TimeSeriesSplit
 from sklearn.preprocessing import StandardScaler
 from sklearn.ensemble import StackingRegressor, GradientBoostingRegressor, RandomForestRegressor
 from sklearn.linear_model import Ridge, Lasso
@@ -19,7 +19,7 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 # Add parent directory to path
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
-from config import PROCESSED_DATA_DIR, MODEL_DIR, RANDOM_STATE, TEST_SIZE, CV_FOLDS
+from config import CURRENT_SEASON, PROCESSED_DATA_DIR, MODEL_DIR, RANDOM_STATE, TEST_SIZE, CV_FOLDS
 
 
 def train_sprint_model():
@@ -62,12 +62,13 @@ def train_sprint_model():
     
     # Train/test split
     print("\nPreparing train/test split...")
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, 
-        test_size=TEST_SIZE, 
-        random_state=RANDOM_STATE,
-        stratify=df['Year'] if 'Year' in df.columns else None
-    )
+    # Temporal split: rows are in chronological order; hold out the most recent.
+    order_cols = [c for c in ('Year', 'Round') if c in df.columns]
+    order = df.sort_values(order_cols, kind='stable').index if order_cols else df.index
+    X, y = X.loc[order], y.loc[order]
+    split = int(len(X) * (1 - TEST_SIZE))
+    X_train, X_test = X.iloc[:split], X.iloc[split:]
+    y_train, y_test = y.iloc[:split], y.iloc[split:]
     print(f"✓ Train set: {len(X_train)} samples")
     print(f"✓ Test set: {len(X_test)} samples")
     
@@ -136,6 +137,9 @@ def train_sprint_model():
         cv=CV_FOLDS,
         n_jobs=-1
     )
+    # StackingRegressor needs a partitioning CV; its OOF predictions therefore
+    # use KFold within the (already temporally held-out) training set. The
+    # main race model uses model.ensemble.TemporalStackingRegressor instead.
     
     print("✓ Model architecture:")
     print("  Base models: Ridge, Lasso, XGBoost, GradientBoosting, RandomForest")
@@ -184,15 +188,15 @@ def train_sprint_model():
     def accuracy_within_n(y_true, y_pred, n):
         return np.mean(np.abs(y_true - y_pred) <= n) * 100
     
-    print(f"\nAccuracy within ±1 position(s):")
+    print("\nAccuracy within ±1 position(s):")
     print(f"  Train: {accuracy_within_n(y_train, y_train_pred, 1):.1f}%")
     print(f"  Test:  {accuracy_within_n(y_test, y_test_pred, 1):.1f}%")
     
-    print(f"\nAccuracy within ±2 position(s):")
+    print("\nAccuracy within ±2 position(s):")
     print(f"  Train: {accuracy_within_n(y_train, y_train_pred, 2):.1f}%")
     print(f"  Test:  {accuracy_within_n(y_test, y_test_pred, 2):.1f}%")
     
-    print(f"\nAccuracy within ±3 position(s):")
+    print("\nAccuracy within ±3 position(s):")
     print(f"  Train: {accuracy_within_n(y_train, y_train_pred, 3):.1f}%")
     print(f"  Test:  {accuracy_within_n(y_test, y_test_pred, 3):.1f}%")
     
@@ -233,7 +237,7 @@ def train_sprint_model():
             print("   Sprint-specific features improve predictions")
         else:
             print("\n⚠️  Sprint model needs more sprint-specific data")
-            print("   Will improve as more 2026 sprint races are added")
+            print(f"   Will improve as more {CURRENT_SEASON} sprint races are added")
         print("="*70)
     
     print("\n" + "="*70)
@@ -243,7 +247,7 @@ def train_sprint_model():
     print("\nNext steps:")
     print("1. Use sprint model for sprint race predictions")
     print("2. Use main model for regular race predictions")
-    print("3. After each 2026 sprint, run auto_retrain.py")
+    print(f"3. After each {CURRENT_SEASON} sprint, run auto_retrain.py")
     print("4. Sprint model accuracy will improve throughout season")
     
     print("\n" + "="*70)

@@ -1,12 +1,12 @@
-Team,ChampionshipsWon,YearsInF1,TeamTier,Notes
-McLaren,8,60,Top,
-Red Bull Racing,6,20,Top,
-Mercedes,8,15,Top,
-Ferrari,16,76,Top,
-Aston Martin,0,5,Midfield,
-Audi,0,30,Midfield,Renamed from Kick Sauber (same team)
-Cadillac,0,1,Midfield,NEW 11th team in 2026
-Alpine,2,7,Midfield,
-Williams,9,48,Midfield,
-RB,0,20,Back,
-Haas F1 Team,0,10,Back,
+Team,FullName,PowerUnit,HistoricalNames,ChampionshipsWon,YearsInF1,TeamTier,Notes
+McLaren,McLaren Mastercard F1 Team,Mercedes,,8,60,Top,
+Red Bull Racing,Oracle Red Bull Racing,Red Bull Ford,,6,20,Top,
+Mercedes,Mercedes-AMG PETRONAS F1 Team,Mercedes,,8,15,Top,
+Ferrari,Scuderia Ferrari HP,Ferrari,,16,76,Top,
+Aston Martin,Aston Martin Aramco F1 Team,Honda,,0,5,Midfield,
+Audi,Audi Revolut F1 Team,Audi,Kick Sauber;Alfa Romeo;Sauber,0,30,Midfield,Renamed from Kick Sauber (same team)
+Cadillac,Cadillac Formula 1 Team,Ferrari,,0,1,Midfield,NEW 11th team in 2026
+Alpine,BWT Alpine F1 Team,Mercedes,,2,7,Midfield,
+Williams,Atlassian Williams F1 Team,Mercedes,,9,48,Midfield,
+RB,Visa Cash App RB,Red Bull Ford,Racing Bulls;AlphaTauri,0,20,Back,
+Haas F1 Team,TGR Haas F1 Team,Ferrari,,0,10,Back,

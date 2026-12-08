@@ -1,5 +1,5 @@
 """
-Step 3: Integrate Winter Testing Data (February 2026)
+Step 3: Integrate Winter Testing Data for Config.SEASON
 Run this script AFTER winter testing is complete
 """
 
@@ -13,17 +13,17 @@ warnings.filterwarnings('ignore')
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from utils.fastf1_helpers import get_winter_testing_data
-from config import CURRENT_SEASON, RAW_DATA_DIR, PROCESSED_DATA_DIR
+from config import CURRENT_SEASON, RAW_DATA_DIR, PROCESSED_DATA_DIR, get_reference_path
 
 
 def collect_winter_testing():
     """
-    Collect winter testing data for 2026
+    Collect winter testing data for CURRENT_SEASON
     
-    NOTE: This will only work AFTER February 2026 winter testing
+    NOTE: This will only work AFTER pre-season testing has taken place
     """
     print("\n" + "="*70)
-    print("🏎️  COLLECTING 2026 WINTER TESTING DATA")
+    print(f"🏎️  COLLECTING {CURRENT_SEASON} WINTER TESTING DATA")
     print("="*70 + "\n")
     
     # Try to fetch winter testing data
@@ -31,12 +31,12 @@ def collect_winter_testing():
     
     if testing_data is None:
         print("\n⚠️  Winter testing data not yet available")
-        print("This is normal if we're before February 2026 testing")
+        print(f"This is normal before {CURRENT_SEASON} pre-season testing")
         print("The model will work without this data (with reduced accuracy)")
         return None
     
     # Save raw testing data
-    output_file = RAW_DATA_DIR / 'winter_testing_2026.csv'
+    output_file = RAW_DATA_DIR / f'winter_testing_{CURRENT_SEASON}.csv'
     testing_data.to_csv(output_file, index=False)
     
     print(f"✓ Saved winter testing data to {output_file}")
@@ -101,11 +101,10 @@ def create_placeholder_testing_data():
     print("📝 CREATING PLACEHOLDER WINTER TESTING DATA")
     print("="*70 + "\n")
     
-    # Load 2026 drivers
-    drivers_file = RAW_DATA_DIR.parent / 'reference' / '2026_drivers.csv'
+    drivers_file = get_reference_path(CURRENT_SEASON, 'drivers')
     
     if not drivers_file.exists():
-        print("❌ 2026 drivers file not found. Run Step 2 first.")
+        print(f"❌ {drivers_file} not found. Run: python season_data.py rollover --season {CURRENT_SEASON}")
         return None
     
     drivers = pd.read_csv(drivers_file)

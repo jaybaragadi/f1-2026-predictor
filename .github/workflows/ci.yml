@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Pytest (features, DNF encoding, temporal training, predictor, Flask + gunicorn import)
+        run: python -m pytest -v
+
+      - name: Smoke - fast train on repo data + /api/predict via Flask test client
+        env:
+          F1_FAST_TRAIN: '1'
+          F1_MODEL_DIR: ${{ runner.temp }}/smoke_models
+        run: |
+          python feature_engineering/build_features.py
+          python model/train_model.py
+          python - <<'PY'
+          from app import app as m
+          import season_data
+          assert m.model_loaded, "model failed to load"
+          client = m.app.test_client()
+          race = season_data.races_as_records()[0]["name"]
+          grid = {d["code"]: i for i, d in enumerate(season_data.drivers_as_records(), 1)}
+          resp = client.post("/api/predict", json={"race": race, "grid_positions": grid})
+          assert resp.status_code == 200, resp.get_json()
+          positions = [p["position"] for p in resp.get_json()["predictions"]]
+          assert positions == list(range(1, len(grid) + 1)), positions
+          print(f"OK: {race} -> {resp.get_json()['predictions'][0]['driverCode']} wins")
+          PY
+
+      - name: Season rollover dry run (offline, next season)
+        env:
+          F1_REFERENCE_DIR: ${{ runner.temp }}/reference
+        run: |
+          mkdir -p "$F1_REFERENCE_DIR" && cp data/reference/*.csv "$F1_REFERENCE_DIR"/
+          NEXT=$(( $(python -c "from config import Config; print(Config.SEASON)") + 1 ))
+          python season_data.py rollover --season "$NEXT" --offline
+          TARGET_SEASON="$NEXT" python diagnose.py
